@@ -1,0 +1,189 @@
+use std::fs;
+use std::process::Command;
+
+use imobox_config::compile_plan;
+use imobox_core::{
+    AppState, CoreType, Group, NodeConfig, Profile, ProtocolConfig, TlsConfig, TransportConfig,
+};
+
+fn find_singbox() -> Option<std::path::PathBuf> {
+    let local = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bin/sing-box.exe");
+    if local.exists() {
+        return Some(local);
+    }
+    None
+}
+
+fn find_xray() -> Option<std::path::PathBuf> {
+    let local = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bin/xray.exe");
+    if local.exists() {
+        return Some(local);
+    }
+    None
+}
+
+fn sample_vless_reality() -> NodeConfig {
+    NodeConfig {
+        server: "reality.example.com".into(),
+        server_port: 443,
+        protocol: ProtocolConfig::Vless {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            flow: Some("xtls-rprx-vision".into()),
+            encryption: Some("none".into()),
+            packet_encoding: Some("xudp".into()),
+        },
+        transport: TransportConfig::Tcp,
+        tls: TlsConfig::Reality {
+            server_name: "www.microsoft.com".into(),
+            fingerprint: Some("chrome".into()),
+            public_key: "rO7F3b0Q4J-1111111111111111111111111111111A".into(),
+            short_id: Some("abcd".into()),
+            spider_x: Some("/".into()),
+        },
+    }
+}
+
+fn sample_hy2() -> NodeConfig {
+    NodeConfig {
+        server: "hy2.example.com".into(),
+        server_port: 443,
+        protocol: ProtocolConfig::Hysteria2 {
+            password: "strong-password".into(),
+            obfs: Some("salamander".into()),
+            obfs_password: Some("obfs-pw".into()),
+            up_mbps: Some(50),
+            down_mbps: Some(200),
+            ports: None,
+        },
+        transport: TransportConfig::Tcp,
+        tls: TlsConfig::Tls {
+            server_name: Some("hy2.example.com".into()),
+            alpn: vec![],
+            fingerprint: None,
+            insecure: false,
+        },
+    }
+}
+
+fn sample_xray_xhttp() -> NodeConfig {
+    NodeConfig {
+        server: "xhttp.example.com".into(),
+        server_port: 443,
+        protocol: ProtocolConfig::Vless {
+            uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            flow: None,
+            encryption: Some("none".into()),
+            packet_encoding: None,
+        },
+        transport: TransportConfig::Xhttp {
+            path: "/xhttp".into(),
+            host: Some("xhttp.example.com".into()),
+            mode: Some("auto".into()),
+            extra: None,
+        },
+        tls: TlsConfig::Tls {
+            server_name: Some("xhttp.example.com".into()),
+            alpn: vec!["h2".into()],
+            fingerprint: Some("chrome".into()),
+            insecure: false,
+        },
+    }
+}
+
+#[test]
+fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
+    let mut state = AppState::default_initialized();
+    let sb_group = state.groups[0].id;
+    let xr_group = Group::new("Xray-Group", CoreType::Xray);
+    let xr_group_id = xr_group.id;
+    state.groups.push(xr_group);
+
+    let p_sb = Profile::new_node(sb_group, "SB-Reality", sample_vless_reality());
+    let p_hy2 = Profile::new_node(sb_group, "SB-Hy2", sample_hy2());
+    let p_xr = Profile::new_node(xr_group_id, "XR-XHTTP", sample_xray_xhttp());
+    let p_cross = Profile::new_chain(sb_group, "Cross-Hy2-XHTTP", vec![p_hy2.id, p_xr.id]);
+
+    let sb_id = p_sb.id;
+    let xr_id = p_xr.id;
+    let cross_id = p_cross.id;
+    state.profiles.extend([p_sb, p_hy2, p_xr, p_cross]);
+
+    let tmp_dir = std::env::temp_dir().join("imobox_config_validation");
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let sb_bin = find_singbox();
+    let xr_bin = find_xray();
+
+    // Test 1: sing-box single node with TUN
+    state.settings.tun_enabled = true;
+    let mut port = 35000u16;
+    let plan_sb = compile_plan(&state, sb_id, None, None, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+
+    // Test 2: Xray single node without TUN
+    state.settings.tun_enabled = false;
+    let plan_xr = compile_plan(&state, xr_id, None, None, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+
+    // Test 3: Cross-core Hy2 (sing-box) -> XHTTP (Xray) WITH TUN gateway (sing-box)
+    state.settings.tun_enabled = true;
+    let plan_cross = compile_plan(&state, cross_id, None, None, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+
+    for (plan_name, plan) in [
+        ("sb_tun", plan_sb),
+        ("xr_plain", plan_xr),
+        ("cross_tun", plan_cross),
+    ] {
+        for spec in &plan.processes {
+            let file = tmp_dir.join(format!("{plan_name}_{}.json", spec.id));
+            fs::write(&file, serde_json::to_string_pretty(&spec.config).unwrap()).unwrap();
+
+            match spec.core {
+                CoreType::SingBox => {
+                    if let Some(bin) = &sb_bin {
+                        let out = Command::new(bin)
+                            .args(["check", "-c"])
+                            .arg(&file)
+                            .output()
+                            .expect("failed executing sing-box check");
+                        assert!(
+                            out.status.success(),
+                            "sing-box check failed for {plan_name}/{}: stdout={} stderr={}",
+                            spec.id,
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                    }
+                }
+                CoreType::Xray => {
+                    if let Some(bin) = &xr_bin {
+                        let out = Command::new(bin)
+                            .args(["run", "-test", "-c"])
+                            .arg(&file)
+                            .output()
+                            .expect("failed executing xray run -test");
+                        assert!(
+                            out.status.success(),
+                            "xray run -test failed for {plan_name}/{}: stdout={} stderr={}",
+                            spec.id,
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

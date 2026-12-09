@@ -1,0 +1,13 @@
+/target
+/dist
+Cargo.lock
+/vendor/
+/bin/*.exe
+/bin/*.srs
+/bin/*.dat
+/bin/*.db
+/data/
+/runtime/
+*.log
+.DS_Store
+Thumbs.db
