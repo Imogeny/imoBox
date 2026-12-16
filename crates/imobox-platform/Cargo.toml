@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 global-hotkey.workspace = true
+image.workspace = true
 imobox-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

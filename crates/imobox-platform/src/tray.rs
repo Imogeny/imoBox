@@ -321,68 +321,64 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Generates a crisp 32x32 RGBA tray icon reflecting current proxy mode
-/// (Gray = Idle, Ocean Blue = System Proxy, Emerald Green = TUN Mode).
-pub fn generate_status_icon(visual: TrayVisualState) -> Result<Icon, String> {
-    let size: usize = 32;
-    let mut rgba = vec![0u8; size * size * 4];
+/// Embedded multi-DPI tray icon assets for all 3 runtime states (OFF / System Proxy / TUN).
+const TRAY_OFF_16: &[u8] = include_bytes!("../assets/tray/fish-off-16.png");
+const TRAY_OFF_24: &[u8] = include_bytes!("../assets/tray/fish-off-24.png");
+const TRAY_OFF_32: &[u8] = include_bytes!("../assets/tray/fish-off-32.png");
+const TRAY_OFF_64: &[u8] = include_bytes!("../assets/tray/fish-off-64.png");
 
-    let (bg_r, bg_g, bg_b) = match visual {
-        TrayVisualState::Idle => (100u8, 116u8, 139u8),       // Slate
-        TrayVisualState::SystemProxy => (37u8, 99u8, 235u8),  // Blue
-        TrayVisualState::TunActive => (16u8, 185u8, 129u8),   // Emerald
+const TRAY_PROXY_16: &[u8] = include_bytes!("../assets/tray/fish-proxy-16.png");
+const TRAY_PROXY_24: &[u8] = include_bytes!("../assets/tray/fish-proxy-24.png");
+const TRAY_PROXY_32: &[u8] = include_bytes!("../assets/tray/fish-proxy-32.png");
+const TRAY_PROXY_64: &[u8] = include_bytes!("../assets/tray/fish-proxy-64.png");
+
+const TRAY_TUN_16: &[u8] = include_bytes!("../assets/tray/fish-tun-16.png");
+const TRAY_TUN_24: &[u8] = include_bytes!("../assets/tray/fish-tun-24.png");
+const TRAY_TUN_32: &[u8] = include_bytes!("../assets/tray/fish-tun-32.png");
+const TRAY_TUN_64: &[u8] = include_bytes!("../assets/tray/fish-tun-64.png");
+
+#[cfg(windows)]
+fn target_tray_icon_px() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    let sm = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    if sm <= 16 {
+        16
+    } else if sm <= 24 {
+        24
+    } else if sm <= 32 {
+        32
+    } else {
+        64
+    }
+}
+
+#[cfg(not(windows))]
+fn target_tray_icon_px() -> u32 {
+    32
+}
+
+/// Loads the DPI-matched original fish status icon for the Windows taskbar tray
+/// (`fish-off` = Idle, `fish-proxy` = System Proxy, `fish-tun` = TUN Mode).
+pub fn generate_status_icon(visual: TrayVisualState) -> Result<Icon, String> {
+    let px = target_tray_icon_px();
+    let png_bytes: &[u8] = match (visual, px) {
+        (TrayVisualState::Idle, 16) => TRAY_OFF_16,
+        (TrayVisualState::Idle, 24) => TRAY_OFF_24,
+        (TrayVisualState::Idle, 32) => TRAY_OFF_32,
+        (TrayVisualState::Idle, _) => TRAY_OFF_64,
+        (TrayVisualState::SystemProxy, 16) => TRAY_PROXY_16,
+        (TrayVisualState::SystemProxy, 24) => TRAY_PROXY_24,
+        (TrayVisualState::SystemProxy, 32) => TRAY_PROXY_32,
+        (TrayVisualState::SystemProxy, _) => TRAY_PROXY_64,
+        (TrayVisualState::TunActive, 16) => TRAY_TUN_16,
+        (TrayVisualState::TunActive, 24) => TRAY_TUN_24,
+        (TrayVisualState::TunActive, 32) => TRAY_TUN_32,
+        (TrayVisualState::TunActive, _) => TRAY_TUN_64,
     };
 
-    let center = (size as f32 - 1.0) / 2.0;
-    let radius = 14.5_f32;
-
-    for y in 0..size {
-        for x in 0..size {
-            let dx = (x as f32 - center).abs();
-            let dy = (y as f32 - center).abs();
-            // Rounded square SDF
-            let corner_r = 6.0_f32;
-            let bx = (dx - (radius - corner_r)).max(0.0);
-            let by = (dy - (radius - corner_r)).max(0.0);
-            let dist = (bx * bx + by * by).sqrt() - corner_r;
-
-            let idx = (y * size + x) * 4;
-            if dist <= 0.5 {
-                let alpha = if dist <= -0.5 {
-                    255u8
-                } else {
-                    ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8
-                };
-
-                // Draw crisp inner white geometric "box / dual-node" glyph
-                let is_glyph = match visual {
-                    TrayVisualState::TunActive => {
-                        // Inner ring + center dot signifying full-tunnel TUN
-                        let r = ((x as f32 - center).powi(2) + (y as f32 - center).powi(2)).sqrt();
-                        (r >= 6.5 && r <= 9.0) || r <= 3.2
-                    }
-                    _ => {
-                        // Clean inner square frame + diagonal split ("dual core box")
-                        let in_box = dx <= 7.5 && dy <= 7.5 && (dx >= 5.0 || dy >= 5.0);
-                        let inner_dot = dx <= 2.2 && dy <= 2.2;
-                        in_box || inner_dot
-                    }
-                };
-
-                if is_glyph {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = alpha;
-                } else {
-                    rgba[idx] = bg_r;
-                    rgba[idx + 1] = bg_g;
-                    rgba[idx + 2] = bg_b;
-                    rgba[idx + 3] = alpha;
-                }
-            }
-        }
-    }
-
-    Icon::from_rgba(rgba, size as u32, size as u32).map_err(|e| e.to_string())
+    let decoded = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to decode embedded tray icon: {e}"))?
+        .into_rgba8();
+    let (w, h) = decoded.dimensions();
+    Icon::from_rgba(decoded.into_raw(), w, h).map_err(|e| e.to_string())
 }

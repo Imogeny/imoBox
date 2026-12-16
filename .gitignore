@@ -1,5 +1,6 @@
 /target
 /dist
+/logocreate/
 Cargo.lock
 /vendor/
 /bin/*.exe

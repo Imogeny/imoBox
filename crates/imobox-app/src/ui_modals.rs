@@ -480,16 +480,82 @@ pub fn show_settings_modal(
 
                 ui.separator();
                 ui.heading("DNS");
+                ui.label(
+                    RichText::new("远程 DNS 优先推荐 IP 形式 DoH（免 bootstrap 域名解析依赖，稳定走代理隧道）")
+                        .color(Palette::TEXT_MUTED),
+                );
+                const REMOTE_DNS_PRESETS: &[(&str, &str)] = &[
+                    ("Cloudflare DoH (1.1.1.1 · 推荐)", "https://1.1.1.1/dns-query"),
+                    ("Cloudflare DoH 备用 (1.0.0.1)", "https://1.0.0.1/dns-query"),
+                    ("Google DoH (8.8.8.8 · ECS)", "https://8.8.8.8/dns-query"),
+                    ("Google DoH 备用 (8.8.4.4 · ECS)", "https://8.8.4.4/dns-query"),
+                    ("Quad9 DoH (9.9.9.9 · 安全过滤)", "https://9.9.9.9/dns-query"),
+                ];
+                const DIRECT_DNS_PRESETS: &[(&str, &str)] = &[
+                    ("阿里 DNS (223.5.5.5 · 推荐)", "223.5.5.5"),
+                    ("腾讯 DNSPod (119.29.29.29)", "119.29.29.29"),
+                    ("阿里 DoH (223.5.5.5)", "https://223.5.5.5/dns-query"),
+                    ("腾讯 DoH (1.12.12.12)", "https://1.12.12.12/dns-query"),
+                ];
+
                 egui::Grid::new("settings_dns_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("远程 DNS:");
-                        ui.text_edit_singleline(&mut modal.dns_remote);
+                        ui.label("远程 DNS 预设:");
+                        let remote_selected = REMOTE_DNS_PRESETS
+                            .iter()
+                            .find(|(_, v)| *v == modal.dns_remote.trim())
+                            .map(|(lbl, _)| *lbl)
+                            .unwrap_or("自定义");
+                        egui::ComboBox::from_id_salt("dns_remote_preset")
+                            .selected_text(remote_selected)
+                            .width(290.0)
+                            .show_ui(ui, |ui| {
+                                for (label, value) in REMOTE_DNS_PRESETS {
+                                    if ui
+                                        .selectable_label(modal.dns_remote.trim() == *value, *label)
+                                        .clicked()
+                                    {
+                                        modal.dns_remote = (*value).to_string();
+                                    }
+                                }
+                            });
                         ui.end_row();
 
-                        ui.label("直连 DNS:");
-                        ui.text_edit_singleline(&mut modal.dns_direct);
+                        ui.label("远程 DNS 地址:");
+                        ui.add_sized(
+                            [310.0, 28.0],
+                            egui::TextEdit::singleline(&mut modal.dns_remote),
+                        );
+                        ui.end_row();
+
+                        ui.label("直连 DNS 预设:");
+                        let direct_selected = DIRECT_DNS_PRESETS
+                            .iter()
+                            .find(|(_, v)| *v == modal.dns_direct.trim())
+                            .map(|(lbl, _)| *lbl)
+                            .unwrap_or("自定义");
+                        egui::ComboBox::from_id_salt("dns_direct_preset")
+                            .selected_text(direct_selected)
+                            .width(290.0)
+                            .show_ui(ui, |ui| {
+                                for (label, value) in DIRECT_DNS_PRESETS {
+                                    if ui
+                                        .selectable_label(modal.dns_direct.trim() == *value, *label)
+                                        .clicked()
+                                    {
+                                        modal.dns_direct = (*value).to_string();
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("直连 DNS 地址:");
+                        ui.add_sized(
+                            [310.0, 28.0],
+                            egui::TextEdit::singleline(&mut modal.dns_direct),
+                        );
                         ui.end_row();
                     });
             });

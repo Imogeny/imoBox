@@ -25,7 +25,7 @@
 
 ## 快速开始（Windows x64）
 
-1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.1.0-win64.zip` 并解压到任意英文路径。
+1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.1.1-win64.zip` 并解压到任意英文路径。
 2. 压缩包内已附带从官方源码编译的 `bin/sing-box.exe`（v1.14.5）与 `bin/xray.exe`（v26.11.9），双击 `imobox.exe` 即可直接运行（便携模式，配置保存在同目录 `data/state.json`）。
 3. 如需开启 **TUN 模式**，可在「设置 → TUN 模式」点击「以管理员身份重启」，即可通过热键或托盘无弹窗秒切 TUN。
 
