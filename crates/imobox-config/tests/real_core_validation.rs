@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-use imobox_config::compile_plan;
+use imobox_config::{compile_android_plan, compile_plan};
 use imobox_core::{
     AppState, CoreType, Group, NodeConfig, Profile, ProtocolConfig, TlsConfig, TransportConfig,
 };
@@ -141,10 +141,35 @@ fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
     })
     .unwrap();
 
+    // Test 4-6: Android plans (single sing-box, single Xray with DoH hijack, cross-core)
+    let plan_and_sb = compile_android_plan(&state, sb_id, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+    assert_eq!(plan_and_sb.processes.len(), 1);
+
+    let plan_and_xr = compile_android_plan(&state, xr_id, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+    assert_eq!(plan_and_xr.processes.len(), 1);
+
+    let plan_and_cross = compile_android_plan(&state, cross_id, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+    assert_eq!(plan_and_cross.processes.len(), 2);
+
     for (plan_name, plan) in [
         ("sb_tun", plan_sb),
         ("xr_plain", plan_xr),
         ("cross_tun", plan_cross),
+        ("android_sb", plan_and_sb),
+        ("android_xr", plan_and_xr),
+        ("android_cross", plan_and_cross),
     ] {
         for spec in &plan.processes {
             let file = tmp_dir.join(format!("{plan_name}_{}.json", spec.id));

@@ -1,0 +1,21 @@
+[package]
+name = "imobox-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "imobox_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chrono.workspace = true
+imobox-config.workspace = true
+imobox-core.workspace = true
+imobox-parser = { path = "../imobox-parser", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

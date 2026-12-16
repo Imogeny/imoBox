@@ -359,6 +359,29 @@ pub fn build_primary_config(
     rule_set_dir: Option<&Path>,
     reject_quic_udp_443: bool,
 ) -> Value {
+    build_primary_config_ex(
+        settings,
+        outbounds,
+        final_proxy_tag,
+        enable_tun,
+        bypass_process_names,
+        rule_set_dir,
+        reject_quic_udp_443,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_primary_config_ex(
+    settings: &AppSettings,
+    outbounds: Vec<Value>,
+    final_proxy_tag: &str,
+    enable_tun: bool,
+    bypass_process_names: &[String],
+    rule_set_dir: Option<&Path>,
+    reject_quic_udp_443: bool,
+    auto_detect_interface: bool,
+) -> Value {
     let listen_addr = if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let mut inbounds = vec![json!({
         "type": "mixed",
@@ -460,7 +483,9 @@ pub fn build_primary_config(
     };
 
     let mut route = Map::new();
-    route.insert("auto_detect_interface".into(), json!(true));
+    if auto_detect_interface {
+        route.insert("auto_detect_interface".into(), json!(true));
+    }
     route.insert("default_domain_resolver".into(), json!("dns-direct"));
     route.insert("rules".into(), Value::Array(route_rules));
     if !rule_sets.is_empty() {

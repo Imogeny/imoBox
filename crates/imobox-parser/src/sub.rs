@@ -1,9 +1,12 @@
+#[cfg(feature = "fetch")]
 use std::time::Duration;
 
 use imobox_core::{Profile, SubscriptionUserInfo};
 use thiserror::Error;
+#[cfg(feature = "fetch")]
 use uuid::Uuid;
 
+#[cfg(feature = "fetch")]
 use crate::{parse_import_text, ParseOutput};
 
 #[derive(Debug, Error)]
@@ -30,6 +33,7 @@ pub struct SubscriptionFetchResult {
 
 /// Fetches a remote subscription URL (optionally through a local proxy like `http://127.0.0.1:20808`)
 /// and parses it into unified `Profile` items.
+#[cfg(feature = "fetch")]
 pub async fn fetch_subscription(
     group_id: Uuid,
     url: &str,

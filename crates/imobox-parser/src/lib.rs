@@ -6,7 +6,9 @@ pub mod uri;
 use imobox_core::Profile;
 use uuid::Uuid;
 
-pub use sub::{fetch_subscription, parse_subscription_userinfo, SubError, SubscriptionFetchResult};
+#[cfg(feature = "fetch")]
+pub use sub::fetch_subscription;
+pub use sub::{parse_subscription_userinfo, SubError, SubscriptionFetchResult};
 
 #[derive(Debug, Clone, Default)]
 pub struct ParseOutput {

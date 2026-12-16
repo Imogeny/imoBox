@@ -4,6 +4,7 @@ pub mod xray;
 use std::path::Path;
 
 use imobox_core::{AppState, CoreError, CoreType, ResolvedHop};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
@@ -20,7 +21,8 @@ pub enum ConfigError {
     PortAllocation(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ProcessRole {
     /// Main user-facing proxy engine
     Primary,
@@ -30,7 +32,7 @@ pub enum ProcessRole {
     TunGateway,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessSpec {
     pub id: String,
     pub core: CoreType,
@@ -40,7 +42,7 @@ pub struct ProcessSpec {
     pub wait_ready_port: Option<u16>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionPlan {
     /// Ordered startup list: start index 0 first, wait ready, then next...
     pub processes: Vec<ProcessSpec>,
@@ -247,6 +249,149 @@ where
         primary_core,
         uses_tun: tun_enabled,
         is_cross_core: is_cross_core || (primary_core == CoreType::Xray && tun_enabled),
+        hop_summary,
+    })
+}
+
+/// Compiles a profile for Android (`VpnService` + `hev-socks5-tunnel` -> local SOCKS5 core).
+///
+/// Key differences from Windows desktop:
+/// - Pure `sing-box` AND pure `Xray` each run in a **single Go process** (saving ~40 MB RAM
+///   on Android 15–17 compared to spawning an extra sing-box TUN gateway), because the ultra-light
+///   C `hev-socks5-tunnel` handles Android's `VpnService` TUN fd directly.
+/// - `sing-box` disables `auto_detect_interface` to avoid Android 11+ SELinux netlink denials
+///   for non-root processes (`addDisallowedApplication` already prevents routing loops).
+/// - `Xray` enables built-in DoH DNS + port-53 hijack (`dns-out`) so TUN UDP/53 queries are
+///   resolved via the user's configured DoH server with zero DNS leak.
+/// - Cross-core chains still bridge segments cleanly over `127.0.0.1` loopback SOCKS5.
+pub fn compile_android_plan<F>(
+    state: &AppState,
+    profile_id: Uuid,
+    mut alloc_port: F,
+) -> Result<ExecutionPlan, ConfigError>
+where
+    F: FnMut() -> Result<u16, ConfigError>,
+{
+    let hops = state.resolve_hops(profile_id)?;
+    if hops.is_empty() {
+        return Err(ConfigError::Core(CoreError::ProfileNotFound(profile_id)));
+    }
+
+    let hop_summary: Vec<(String, CoreType)> =
+        hops.iter().map(|h| (h.name.clone(), h.core)).collect();
+
+    let uses_xtls_vision = hops.iter().any(|h| {
+        matches!(
+            &h.node.protocol,
+            imobox_core::ProtocolConfig::Vless { flow: Some(f), .. }
+                if f.to_lowercase().starts_with("xtls-")
+        )
+    });
+
+    let mut segments: Vec<Segment> = Vec::new();
+    for hop in hops {
+        if let Some(last) = segments.last_mut() {
+            if last.core == hop.core {
+                last.hops.push(hop);
+                continue;
+            }
+        }
+        segments.push(Segment {
+            core: hop.core,
+            hops: vec![hop],
+        });
+    }
+
+    let is_cross_core = segments.len() > 1;
+    let last_idx = segments.len() - 1;
+    let primary_core = segments[last_idx].core;
+
+    let mut processes: Vec<ProcessSpec> = Vec::new();
+    let mut prev_bridge_port: Option<u16> = None;
+
+    for (seg_idx, seg) in segments[..last_idx].iter().enumerate() {
+        let listen_port = alloc_port()?;
+        let (outbounds, exit_tag) = build_segment_outbounds(seg, prev_bridge_port)?;
+        let config = match seg.core {
+            CoreType::SingBox => singbox::build_bridge_segment_config(
+                listen_port,
+                outbounds,
+                &exit_tag,
+                &state.settings.log_level,
+            ),
+            CoreType::Xray => xray::build_bridge_segment_config(
+                listen_port,
+                outbounds,
+                &exit_tag,
+                &state.settings.log_level,
+            ),
+        };
+
+        processes.push(ProcessSpec {
+            id: format!("bridge-{seg_idx}-{}", seg.core.as_str()),
+            core: seg.core,
+            role: ProcessRole::BridgeSegment,
+            config,
+            wait_ready_port: Some(listen_port),
+        });
+        prev_bridge_port = Some(listen_port);
+    }
+
+    let last_seg = &segments[last_idx];
+    let (final_outbounds, final_exit_tag) = build_segment_outbounds(last_seg, prev_bridge_port)?;
+
+    let (socks_port, http_port) = match last_seg.core {
+        CoreType::SingBox => {
+            let cfg = singbox::build_primary_config_ex(
+                &state.settings,
+                final_outbounds,
+                &final_exit_tag,
+                false,
+                &[],
+                None,
+                uses_xtls_vision,
+                false,
+            );
+            processes.push(ProcessSpec {
+                id: "primary-sing-box".to_string(),
+                core: CoreType::SingBox,
+                role: ProcessRole::Primary,
+                config: cfg,
+                wait_ready_port: Some(state.settings.mixed_port),
+            });
+            (state.settings.mixed_port, state.settings.mixed_port)
+        }
+        CoreType::Xray => {
+            let sp = state.settings.mixed_port;
+            let hp = state.settings.mixed_port.saturating_add(1);
+            let cfg = xray::build_primary_config_ex(
+                &state.settings,
+                sp,
+                hp,
+                final_outbounds,
+                &final_exit_tag,
+                None,
+                uses_xtls_vision,
+                true,
+            );
+            processes.push(ProcessSpec {
+                id: "primary-xray".to_string(),
+                core: CoreType::Xray,
+                role: ProcessRole::Primary,
+                config: cfg,
+                wait_ready_port: Some(sp),
+            });
+            (sp, hp)
+        }
+    };
+
+    Ok(ExecutionPlan {
+        processes,
+        socks_port,
+        http_port,
+        primary_core,
+        uses_tun: true,
+        is_cross_core,
         hop_summary,
     })
 }

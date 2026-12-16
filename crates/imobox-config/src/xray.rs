@@ -373,6 +373,29 @@ pub fn build_primary_config(
     xray_asset_dir: Option<&Path>,
     reject_quic_udp_443: bool,
 ) -> Value {
+    build_primary_config_ex(
+        settings,
+        socks_port,
+        http_port,
+        outbounds,
+        final_proxy_tag,
+        xray_asset_dir,
+        reject_quic_udp_443,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_primary_config_ex(
+    settings: &AppSettings,
+    socks_port: u16,
+    http_port: u16,
+    outbounds: Vec<Value>,
+    final_proxy_tag: &str,
+    xray_asset_dir: Option<&Path>,
+    reject_quic_udp_443: bool,
+    enable_dns_hijack: bool,
+) -> Value {
     let listen_addr = if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let default_tag = match settings.routing_mode {
         RoutingMode::Direct => "direct",
@@ -382,9 +405,23 @@ pub fn build_primary_config(
     let mut all_outbounds = outbounds;
     all_outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
     all_outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
+    if enable_dns_hijack {
+        all_outbounds.push(json!({ "tag": "dns-out", "protocol": "dns" }));
+    }
     all_outbounds = reorder_default_first(all_outbounds, default_tag);
 
-    let mut rules: Vec<Value> = vec![json!({
+    let mut rules: Vec<Value> = Vec::new();
+
+    if enable_dns_hijack {
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": ["socks-in"],
+            "port": "53",
+            "outboundTag": "dns-out"
+        }));
+    }
+
+    rules.push(json!({
         "type": "field",
         "ip": [
             "127.0.0.0/8",
@@ -395,7 +432,7 @@ pub fn build_primary_config(
             "fc00::/7"
         ],
         "outboundTag": "direct"
-    })];
+    }));
 
     if reject_quic_udp_443 {
         rules.push(json!({
@@ -437,11 +474,21 @@ pub fn build_primary_config(
         }
     }
 
-    json!({
-        "log": {
+    let mut root = Map::new();
+    root.insert(
+        "log".into(),
+        json!({
             "loglevel": xray_log_level(&settings.log_level)
-        },
-        "inbounds": [
+        }),
+    );
+
+    if enable_dns_hijack {
+        root.insert("dns".into(), build_xray_dns_config(settings));
+    }
+
+    root.insert(
+        "inbounds".into(),
+        json!([
             {
                 "tag": "socks-in",
                 "listen": listen_addr,
@@ -463,12 +510,64 @@ pub fn build_primary_config(
                     "destOverride": ["http", "tls", "quic"]
                 }
             }
-        ],
-        "outbounds": all_outbounds,
-        "routing": {
+        ]),
+    );
+    root.insert("outbounds".into(), Value::Array(all_outbounds));
+    root.insert(
+        "routing".into(),
+        json!({
             "domainStrategy": "IPIfNonMatch",
             "rules": rules
+        }),
+    );
+
+    Value::Object(root)
+}
+
+fn build_xray_dns_config(settings: &AppSettings) -> Value {
+    let remote = settings.dns_remote.trim();
+    let remote_addr = if remote.is_empty() {
+        "https://1.1.1.1/dns-query".to_string()
+    } else if remote.eq_ignore_ascii_case("local") {
+        "localhost".to_string()
+    } else {
+        remote.strip_prefix("udp://").unwrap_or(remote).to_string()
+    };
+
+    let direct = settings.dns_direct.trim();
+    let direct_addr = if direct.is_empty() || direct.eq_ignore_ascii_case("local") {
+        "223.5.5.5".to_string()
+    } else if let Some(rest) = direct.strip_prefix("https://") {
+        format!("https+local://{rest}")
+    } else {
+        direct.strip_prefix("udp://").unwrap_or(direct).to_string()
+    };
+
+    let mut servers: Vec<Value> = Vec::new();
+    if settings.routing_mode == RoutingMode::Direct {
+        servers.push(json!(direct_addr));
+    } else {
+        if settings.routing_mode == RoutingMode::BypassCn {
+            servers.push(json!({
+                "address": direct_addr,
+                "domains": [
+                    "domain:cn",
+                    "domain:baidu.com",
+                    "domain:qq.com",
+                    "domain:taobao.com",
+                    "domain:jd.com",
+                    "domain:bilibili.com",
+                    "domain:aliyun.com"
+                ],
+                "skipFallback": true
+            }));
         }
+        servers.push(json!(remote_addr));
+    }
+
+    json!({
+        "servers": servers,
+        "queryStrategy": "UseIPv4"
     })
 }
 
