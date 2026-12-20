@@ -84,12 +84,19 @@ class StateRepository(context: Context) {
     }
 
     fun readPersistedVpnRunning(): Boolean {
+        val st = readPersistedStatus().state
+        return st == com.imobox.android.vpn.VpnRunState.RUNNING ||
+            st == com.imobox.android.vpn.VpnRunState.STARTING
+    }
+
+    fun readPersistedStatus(): com.imobox.android.vpn.VpnStatusSnapshot {
         return try {
-            if (!statusFile.exists()) return false
+            if (!statusFile.exists()) return com.imobox.android.vpn.VpnStatusSnapshot()
             val txt = statusFile.readText(Charsets.UTF_8)
-            txt.contains("\"RUNNING\"") || txt.contains("\"STARTING\"")
+            if (txt.isBlank()) return com.imobox.android.vpn.VpnStatusSnapshot()
+            NativeBridge.json.decodeFromString(txt)
         } catch (_: Exception) {
-            false
+            com.imobox.android.vpn.VpnStatusSnapshot()
         }
     }
 

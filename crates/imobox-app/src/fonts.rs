@@ -8,17 +8,25 @@ use tracing::info;
 /// sharing OS page-cache pages directly and speeding up cold startup.
 pub fn install_system_cjk_fonts(ctx: &egui::Context) {
     let cjk_candidates: &[&str] = &[
+        // macOS system CJK fonts
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        // Windows system CJK fonts
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\Deng.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
+        // Linux system CJK fonts
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ];
 
     let symbol_candidates: &[&str] = &[
+        "/System/Library/Fonts/Apple Symbols.ttf",
         r"C:\Windows\Fonts\seguisym.ttf",
         r"C:\Windows\Fonts\seguiemj.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",

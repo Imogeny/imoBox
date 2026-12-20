@@ -148,14 +148,19 @@ where
     let last_seg = &segments[last_idx];
     let (final_outbounds, final_exit_tag) = build_segment_outbounds(last_seg, prev_bridge_port)?;
 
-    // Determine downstream binary names that TUN must bypass to prevent loopback cycles on Windows
+    // Determine downstream binary names that TUN must bypass to prevent loopback cycles
     let mut tun_bypass_procs = Vec::new();
     if tun_enabled {
+        #[cfg(windows)]
+        let (xray_proc, sb_proc) = ("xray.exe", "sing-box.exe");
+        #[cfg(not(windows))]
+        let (xray_proc, sb_proc) = ("xray", "sing-box");
+
         if segments.iter().any(|s| s.core == CoreType::Xray) {
-            tun_bypass_procs.push("xray.exe".to_string());
+            tun_bypass_procs.push(xray_proc.to_string());
         }
         if is_cross_core && segments[..last_idx].iter().any(|s| s.core == CoreType::SingBox) {
-            tun_bypass_procs.push("sing-box.exe".to_string());
+            tun_bypass_procs.push(sb_proc.to_string());
         }
     }
 

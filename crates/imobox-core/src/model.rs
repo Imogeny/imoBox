@@ -501,10 +501,24 @@ fn default_tun_stack() -> String {
     "mixed".to_string()
 }
 fn default_singbox_path() -> String {
-    "bin/sing-box.exe".to_string()
+    #[cfg(windows)]
+    {
+        "bin/sing-box.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "bin/sing-box".to_string()
+    }
 }
 fn default_xray_path() -> String {
-    "bin/xray.exe".to_string()
+    #[cfg(windows)]
+    {
+        "bin/xray.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "bin/xray".to_string()
+    }
 }
 fn default_rule_set_dir() -> String {
     "bin/rules".to_string()

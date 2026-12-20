@@ -70,7 +70,54 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::process::Command;
+
+    use crate::PlatformError;
+
+    pub fn is_elevated() -> bool {
+        Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false)
+    }
+
+    /// Relaunches the current executable with macOS Administrator privileges (native Touch ID / password dialog)
+    /// so `sing-box` can allocate a `utun` interface without disabling SIP.
+    pub fn relaunch_as_admin(args: &str) -> Result<(), PlatformError> {
+        let exe = std::env::current_exe()
+            .map_err(|e| PlatformError::Elevation(e.to_string()))?;
+        let exe_escaped = exe
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let cmd_str = if args.trim().is_empty() {
+            format!("\\\"{exe_escaped}\\\" >/dev/null 2>&1 &")
+        } else {
+            let args_escaped = args.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\\\"{exe_escaped}\\\" {args_escaped} >/dev/null 2>&1 &")
+        };
+        let script = format!("do shell script \"{cmd_str}\" with administrator privileges");
+        let out = Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| PlatformError::Elevation(format!("osascript failed: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(PlatformError::Elevation(format!(
+                "管理员授权已取消或失败: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use crate::PlatformError;
 

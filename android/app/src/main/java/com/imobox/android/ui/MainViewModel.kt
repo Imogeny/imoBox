@@ -88,12 +88,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         override fun onServiceDisconnected(name: ComponentName?) {
             serviceMessenger = null
             bound = false
+            syncStatusFromDisk()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            serviceMessenger = null
+            bound = false
+            syncStatusFromDisk()
+            if (uiForeground) {
+                bindVpnService()
+            }
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            serviceMessenger = null
+            bound = false
         }
     }
 
+    @Volatile
+    private var uiForeground = false
+
     init {
         loadState()
-        bindVpnService()
+        syncStatusFromDisk()
+    }
+
+    fun onUiStart() {
+        uiForeground = true
+        syncStatusFromDisk()
+        if (!bound || serviceMessenger == null) {
+            bindVpnService()
+        } else {
+            sendToService(VpnIpc.MSG_REGISTER_CLIENT)
+        }
+    }
+
+    fun onUiStop() {
+        uiForeground = false
+        unbindVpnService()
+    }
+
+    private fun syncStatusFromDisk() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _vpnStatus.value = repo.readPersistedStatus()
+        }
     }
 
     private fun bindVpnService() {
@@ -105,7 +144,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    override fun onCleared() {
+    private fun unbindVpnService() {
         if (bound) {
             sendToService(VpnIpc.MSG_UNREGISTER_CLIENT)
             try {
@@ -113,7 +152,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: Exception) {
             }
             bound = false
+            serviceMessenger = null
         }
+    }
+
+    override fun onCleared() {
+        unbindVpnService()
         super.onCleared()
     }
 
@@ -343,6 +387,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _toastMessage.value = "请先选择一个节点"
             return
         }
+        if (!bound || serviceMessenger == null) {
+            bindVpnService()
+        }
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, ImoVpnService::class.java).apply {
             action = VpnIpc.ACTION_START
@@ -352,14 +399,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopVpn() {
-        if (!sendToService(VpnIpc.MSG_STOP_VPN)) {
-            val ctx = getApplication<Application>()
-            ctx.startService(
-                Intent(ctx, ImoVpnService::class.java).apply {
-                    action = VpnIpc.ACTION_STOP
-                }
-            )
+        val ctx = getApplication<Application>()
+        val sentViaBinder = sendToService(VpnIpc.MSG_STOP_VPN)
+        // Always also send explicit broadcast so stop succeeds even if Binder died during Doze
+        ctx.sendBroadcast(Intent(VpnIpc.ACTION_BROADCAST_STOP).setPackage(ctx.packageName))
+        if (!sentViaBinder) {
+            try {
+                ctx.startService(
+                    Intent(ctx, ImoVpnService::class.java).apply {
+                        action = VpnIpc.ACTION_STOP
+                    }
+                )
+            } catch (_: Exception) {
+            }
         }
+        // Optimistically show stopped if the :vpn process was already dead
+        _vpnStatus.value = VpnStatusSnapshot(state = VpnRunState.STOPPED)
     }
 
     fun clearLogs() {

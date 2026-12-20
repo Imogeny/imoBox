@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,9 +10,11 @@ use imobox_core::{
 use imobox_engine::log_buf::{LogBuffer, LogLevel};
 use imobox_engine::{tcping_profiles, EngineManager, EngineStatus};
 use imobox_parser::{fetch_subscription, parse_import_text};
+#[cfg(windows)]
+use imobox_platform::{HotkeyController, TrayController};
 use imobox_platform::{
     disable_system_proxy, enable_system_proxy, is_elevated, relaunch_as_admin, trim_working_set,
-    HotkeyAction, HotkeyController, TrayAction, TrayController,
+    HotkeyAction, TrayAction,
 };
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -59,7 +63,10 @@ pub enum TrayMsg {
 #[derive(Clone)]
 struct TrayNotifier {
     tx: std::sync::mpsc::Sender<TrayMsg>,
+    #[cfg(windows)]
     thread_id: Arc<AtomicU32>,
+    #[cfg(not(windows))]
+    egui_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl TrayNotifier {
@@ -84,7 +91,13 @@ impl TrayNotifier {
     }
 
     #[cfg(not(windows))]
-    fn wake(&self) {}
+    fn wake(&self) {
+        if let Ok(g) = self.egui_ctx.lock() {
+            if let Some(ctx) = g.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +125,7 @@ pub struct SharedUiSnapshot {
 }
 
 impl SharedUiSnapshot {
+    #[allow(dead_code)]
     pub fn set_hwnd(&self, raw: isize) {
         self.hwnd.store(raw, Ordering::Release);
     }
@@ -203,6 +217,37 @@ impl SharedUiSnapshot {
 pub struct BackendHandle {
     pub cmd_tx: mpsc::UnboundedSender<BackendCmd>,
     pub shared: SharedUiSnapshot,
+    #[cfg(not(windows))]
+    pub tray_rx: Option<std::sync::mpsc::Receiver<TrayMsg>>,
+}
+
+#[cfg(not(windows))]
+pub fn map_tray_action(action: TrayAction) -> BackendCmd {
+    match action {
+        TrayAction::ShowWindow => BackendCmd::ShowWindow,
+        TrayAction::ToggleSystemProxy => BackendCmd::ToggleSystemProxy,
+        TrayAction::ToggleTun => BackendCmd::ToggleTun,
+        TrayAction::SetRoutingMode(m) => BackendCmd::SetRoutingMode(m),
+        TrayAction::SelectProfile(id) => BackendCmd::StartProfile(id),
+        TrayAction::ImportClipboard => BackendCmd::ImportClipboard,
+        TrayAction::UpdateActiveSubscription => BackendCmd::UpdateSubscription {
+            group_id: Uuid::nil(),
+            via_proxy: false,
+        },
+        TrayAction::ReloadCore => BackendCmd::ReloadCore,
+        TrayAction::Quit => BackendCmd::Quit,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn map_hotkey_action(act: HotkeyAction) -> BackendCmd {
+    match act {
+        HotkeyAction::ToggleTun => BackendCmd::ToggleTun,
+        HotkeyAction::ToggleSystemProxy => BackendCmd::ToggleSystemProxy,
+        HotkeyAction::ToggleWindow => BackendCmd::ToggleWindow,
+        HotkeyAction::ImportClipboard => BackendCmd::ImportClipboard,
+        HotkeyAction::ReloadCore => BackendCmd::ReloadCore,
+    }
 }
 
 impl BackendHandle {
@@ -259,20 +304,29 @@ pub fn spawn_backend() -> BackendHandle {
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<BackendCmd>();
     let (tray_tx_raw, tray_rx) = std::sync::mpsc::channel::<TrayMsg>();
-    let tray_thread_id = Arc::new(AtomicU32::new(0));
-    let tray_notifier = TrayNotifier {
-        tx: tray_tx_raw,
-        thread_id: tray_thread_id.clone(),
+
+    #[cfg(windows)]
+    let tray_notifier = {
+        let tray_thread_id = Arc::new(AtomicU32::new(0));
+        // Spawn dedicated event-driven Win32 Tray + Global Hotkey thread (0% idle CPU)
+        spawn_tray_and_hotkey_thread(
+            initial_state.clone(),
+            cmd_tx.clone(),
+            tray_rx,
+            tray_thread_id.clone(),
+            logs.clone(),
+        );
+        TrayNotifier {
+            tx: tray_tx_raw,
+            thread_id: tray_thread_id,
+        }
     };
 
-    // Spawn dedicated event-driven Tray + Global Hotkey thread (0% idle CPU)
-    spawn_tray_and_hotkey_thread(
-        initial_state.clone(),
-        cmd_tx.clone(),
-        tray_rx,
-        tray_thread_id,
-        logs.clone(),
-    );
+    #[cfg(not(windows))]
+    let tray_notifier = TrayNotifier {
+        tx: tray_tx_raw,
+        egui_ctx: shared.egui_ctx.clone(),
+    };
 
     // Spawn lightweight single-threaded Tokio actor thread
     let shared_clone = shared.clone();
@@ -294,22 +348,39 @@ pub fn spawn_backend() -> BackendHandle {
         })
         .expect("failed to spawn backend thread");
 
-    BackendHandle { cmd_tx, shared }
+    BackendHandle {
+        cmd_tx,
+        shared,
+        #[cfg(not(windows))]
+        tray_rx: Some(tray_rx),
+    }
 }
 
 fn normalize_core_paths(paths: &AppPaths, state: &mut AppState, logs: &LogBuffer) {
-    let default_sb = paths.bin_dir.join("sing-box.exe");
+    #[cfg(windows)]
+    let (sb_name, sb_rel, xr_name, xr_rel) =
+        ("sing-box.exe", "bin/sing-box.exe", "xray.exe", "bin/xray.exe");
+    #[cfg(not(windows))]
+    let (sb_name, sb_rel, xr_name, xr_rel) = ("sing-box", "bin/sing-box", "xray", "bin/xray");
+
+    let default_sb = paths.bin_dir.join(sb_name);
     let sb_lower = state.settings.singbox_path.to_lowercase();
-    if default_sb.exists() && (sb_lower.contains("v2rayn") || sb_lower == r"d:\singbox\sing-box.exe") {
-        state.settings.singbox_path = "bin/sing-box.exe".to_string();
-        logs.push("system", LogLevel::Info, "已切换为本地编译内核 bin/sing-box.exe");
+    if default_sb.exists()
+        && (sb_lower.contains("v2rayn")
+            || sb_lower == r"d:\singbox\sing-box.exe"
+            || (!cfg!(windows) && sb_lower.ends_with(".exe")))
+    {
+        state.settings.singbox_path = sb_rel.to_string();
+        logs.push("system", LogLevel::Info, format!("已切换为本地内核 {sb_rel}"));
     }
 
-    let default_xr = paths.bin_dir.join("xray.exe");
+    let default_xr = paths.bin_dir.join(xr_name);
     let xr_lower = state.settings.xray_path.to_lowercase();
-    if default_xr.exists() && xr_lower.contains("v2rayn") {
-        state.settings.xray_path = "bin/xray.exe".to_string();
-        logs.push("system", LogLevel::Info, "已切换为本地编译内核 bin/xray.exe");
+    if default_xr.exists()
+        && (xr_lower.contains("v2rayn") || (!cfg!(windows) && xr_lower.ends_with(".exe")))
+    {
+        state.settings.xray_path = xr_rel.to_string();
+        logs.push("system", LogLevel::Info, format!("已切换为本地内核 {xr_rel}"));
     }
 
     if state.settings.rule_set_dir.to_lowercase().contains("v2rayn") {
@@ -317,6 +388,7 @@ fn normalize_core_paths(paths: &AppPaths, state: &mut AppState, logs: &LogBuffer
     }
 }
 
+#[cfg(windows)]
 fn spawn_tray_and_hotkey_thread(
     initial_state: AppState,
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
@@ -462,12 +534,6 @@ fn wait_and_dispatch_os_message() -> bool {
         }
         true
     }
-}
-
-#[cfg(not(windows))]
-fn wait_and_dispatch_os_message() -> bool {
-    std::thread::sleep(Duration::from_millis(50));
-    true
 }
 
 async fn backend_loop(

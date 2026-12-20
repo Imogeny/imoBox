@@ -215,11 +215,16 @@ impl EngineManager {
         None
     }
 
-    /// Resolves `sing-box.exe` / `xray.exe`, checking configured path, `bin/`, and common fallback dirs.
+    /// Resolves `sing-box` / `xray`, checking configured path, `bin/`, and PATH.
     pub fn resolve_core_binary(&self, state: &AppState, core: CoreType) -> PathBuf {
+        #[cfg(windows)]
+        let (sb_exe, xr_exe) = ("sing-box.exe", "xray.exe");
+        #[cfg(not(windows))]
+        let (sb_exe, xr_exe) = ("sing-box", "xray");
+
         let (configured, exe_name) = match core {
-            CoreType::SingBox => (&state.settings.singbox_path, "sing-box.exe"),
-            CoreType::Xray => (&state.settings.xray_path, "xray.exe"),
+            CoreType::SingBox => (&state.settings.singbox_path, sb_exe),
+            CoreType::Xray => (&state.settings.xray_path, xr_exe),
         };
 
         let primary = self.paths.resolve_binary(configured, exe_name);

@@ -22,10 +22,15 @@ class ImoTileService : TileService() {
         val repo = StateRepository(this)
         val running = repo.readPersistedVpnRunning()
         if (running) {
-            val stop = Intent(this, ImoVpnService::class.java).apply {
-                action = VpnIpc.ACTION_STOP
+            sendBroadcast(Intent(VpnIpc.ACTION_BROADCAST_STOP).setPackage(packageName))
+            try {
+                startService(
+                    Intent(this, ImoVpnService::class.java).apply {
+                        action = VpnIpc.ACTION_STOP
+                    }
+                )
+            } catch (_: Exception) {
             }
-            startService(stop)
             qsTile?.let {
                 it.state = Tile.STATE_INACTIVE
                 it.subtitle = "已停止"

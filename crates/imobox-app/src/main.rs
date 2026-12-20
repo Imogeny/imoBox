@@ -35,6 +35,14 @@ struct ImoBoxApp {
     settings_modal: Option<SettingsModal>,
     config_preview_modal: Option<(String, String)>,
 
+    // Main-thread Tray & Hotkeys on macOS / Linux (AppKit requires NSStatusBar on main thread)
+    #[cfg(not(windows))]
+    tray: Option<imobox_platform::TrayController>,
+    #[cfg(not(windows))]
+    hotkeys: Option<imobox_platform::HotkeyController>,
+    #[cfg(not(windows))]
+    tray_rx: Option<std::sync::mpsc::Receiver<crate::backend::TrayMsg>>,
+
     // Frame-level revision caches -> 0 mutex locks & 0 deep clones during window resize/hover
     cached_ui_rev: u64,
     cached_state: AppState,
@@ -48,7 +56,7 @@ struct ImoBoxApp {
 }
 
 impl ImoBoxApp {
-    fn new(cc: &eframe::CreationContext<'_>, backend: BackendHandle) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mut backend: BackendHandle) -> Self {
         fonts::install_system_cjk_fonts(&cc.egui_ctx);
         apply_light_theme(&cc.egui_ctx);
 
@@ -74,6 +82,40 @@ impl ImoBoxApp {
         let initial_status = backend.shared.engine_status.lock().unwrap().clone();
         let initial_rev = backend.shared.ui_revision();
 
+        #[cfg(not(windows))]
+        let (tray, hotkeys, tray_rx) = {
+            let rx = backend.tray_rx.take();
+            let t = match imobox_platform::TrayController::new(&initial_state, None) {
+                Ok(ctrl) => Some(ctrl),
+                Err(e) => {
+                    backend
+                        .shared
+                        .logs
+                        .push("tray", LogLevel::Warn, format!("菜单栏图标初始化失败: {e}"));
+                    None
+                }
+            };
+            let hk = match imobox_platform::HotkeyController::new() {
+                Ok(mut ctrl) => {
+                    for w in ctrl.apply_bindings(&initial_state.settings.hotkeys) {
+                        backend.shared.logs.push("hotkey", LogLevel::Warn, w);
+                    }
+                    Some(ctrl)
+                }
+                Err(e) => {
+                    backend
+                        .shared
+                        .logs
+                        .push("hotkey", LogLevel::Warn, format!("全局热键初始化失败: {e}"));
+                    None
+                }
+            };
+            (t, hk, rx)
+        };
+
+        #[cfg(windows)]
+        let _ = &mut backend;
+
         Self {
             backend,
             search_query: String::new(),
@@ -83,6 +125,12 @@ impl ImoBoxApp {
             group_modal: None,
             settings_modal: None,
             config_preview_modal: None,
+            #[cfg(not(windows))]
+            tray,
+            #[cfg(not(windows))]
+            hotkeys,
+            #[cfg(not(windows))]
+            tray_rx,
             cached_ui_rev: initial_rev,
             cached_state: initial_state,
             cached_status: initial_status,
@@ -92,6 +140,50 @@ impl ImoBoxApp {
             cached_logs: Vec::new(),
             cached_filter_key: (u64::MAX, Uuid::nil(), String::new()),
             cached_filtered_indices: Vec::new(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_main_thread_tray_and_hotkeys(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    crate::backend::TrayMsg::Sync {
+                        state,
+                        running_core,
+                    } => {
+                        if let Some(t) = &mut self.tray {
+                            t.sync_state(&state, running_core);
+                        }
+                    }
+                    crate::backend::TrayMsg::RebindHotkeys(bindings) => {
+                        if let Some(hk) = &mut self.hotkeys {
+                            for w in hk.apply_bindings(&bindings) {
+                                self.backend.shared.logs.push("hotkey", LogLevel::Warn, w);
+                            }
+                        }
+                    }
+                    crate::backend::TrayMsg::Shutdown => {
+                        if let Some(hk) = &mut self.hotkeys {
+                            hk.unregister_all();
+                        }
+                        self.tray = None;
+                    }
+                }
+            }
+        }
+        if let Some(t) = &self.tray {
+            for action in t.poll_actions() {
+                self.backend.send(crate::backend::map_tray_action(action));
+            }
+        }
+        if let Some(hk) = &self.hotkeys {
+            for act in hk.poll_actions() {
+                self.backend.send(crate::backend::map_hotkey_action(act));
+            }
+        }
+        if self.tray.is_some() || self.hotkeys.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
@@ -142,6 +234,9 @@ impl ImoBoxApp {
 
 impl eframe::App for ImoBoxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(windows))]
+        self.poll_main_thread_tray_and_hotkeys(ctx);
+
         self.refresh_caches();
 
         // Intercept close button -> hide to tray via Win32 HWND and trim working set

@@ -4,8 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.VpnService
@@ -17,9 +20,11 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.imobox.android.MainActivity
 import com.imobox.android.R
 import com.imobox.android.bridge.AndroidPlanResponse
@@ -38,13 +43,18 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class ImoVpnService : VpnService() {
 
     companion object {
         private const val CHANNEL_ID = "imobox_vpn_channel"
         private const val NOTIF_ID = 1001
-        private const val MAX_LOG_LINES = 800
+        private const val MAX_LOG_LINES = 600
+        private const val IPC_MAX_LOG_LINES = 220
+        private const val IPC_MAX_LOG_CHARS = 28_000
+        private const val TPROXY_STOP_TIMEOUT_MS = 1500L
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -56,13 +66,25 @@ class ImoVpnService : VpnService() {
 
     private val logLines = ArrayDeque<String>(MAX_LOG_LINES)
     private val logLock = Any()
+    private val logFlushScheduled = AtomicBoolean(false)
 
     @Volatile
     private var currentStatus = VpnStatusSnapshot()
 
+    @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
+
     private var statsJob: Job? = null
-    private var startStopLock = Any()
+    private val sessionGen = AtomicLong(0L)
+    private val startLock = Any()
+
+    private val stopReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == VpnIpc.ACTION_BROADCAST_STOP) {
+                requestStopVpn(stopSelfAfter = true, errorOverride = null)
+            }
+        }
+    }
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -80,17 +102,19 @@ class ImoVpnService : VpnService() {
                 VpnIpc.MSG_START_VPN -> {
                     val pid = msg.data?.getString(VpnIpc.KEY_PROFILE_ID)
                     promoteForegroundImmediate("正在启动代理内核...")
-                    serviceScope.launch { startVpnInternal(pid) }
+                    val gen = sessionGen.incrementAndGet()
+                    serviceScope.launch { startVpnInternal(pid, gen) }
                 }
                 VpnIpc.MSG_STOP_VPN -> {
-                    serviceScope.launch { stopVpnInternal(stopSelfAfter = true) }
+                    requestStopVpn(stopSelfAfter = true, errorOverride = null)
                 }
                 VpnIpc.MSG_CLEAR_LOGS -> {
                     synchronized(logLock) { logLines.clear() }
-                    broadcastLogs()
+                    broadcastLogsNow()
                 }
                 VpnIpc.MSG_REQUEST_SNAPSHOT -> {
                     msg.replyTo?.let {
+                        clients.add(it)
                         sendStatusTo(it)
                         sendLogsTo(it)
                     }
@@ -109,16 +133,20 @@ class ImoVpnService : VpnService() {
             context = this,
             onLogLine = { line -> appendLog(line) },
             onUnexpectedExit = { procId, code ->
-                serviceScope.launch {
-                    if (currentStatus.state == VpnRunState.RUNNING || currentStatus.state == VpnRunState.STARTING) {
-                        val err = "内核 $procId 异常退出 (code=$code)"
-                        stopVpnInternal(stopSelfAfter = true, errorOverride = err)
-                    }
+                if (currentStatus.state == VpnRunState.RUNNING || currentStatus.state == VpnRunState.STARTING) {
+                    val err = "内核 $procId 异常退出 (code=$code)"
+                    requestStopVpn(stopSelfAfter = true, errorOverride = err)
                 }
             },
         )
         createNotificationChannel()
         persistStatus(currentStatus)
+        ContextCompat.registerReceiver(
+            this,
+            stopReceiver,
+            IntentFilter(VpnIpc.ACTION_BROADCAST_STOP),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? {
@@ -132,25 +160,27 @@ class ImoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             VpnIpc.ACTION_STOP -> {
-                serviceScope.launch { stopVpnInternal(stopSelfAfter = true) }
+                requestStopVpn(stopSelfAfter = true, errorOverride = null)
             }
             VpnIpc.ACTION_TOGGLE -> {
                 if (currentStatus.state == VpnRunState.RUNNING || currentStatus.state == VpnRunState.STARTING) {
-                    serviceScope.launch { stopVpnInternal(stopSelfAfter = true) }
+                    requestStopVpn(stopSelfAfter = true, errorOverride = null)
                 } else {
                     promoteForegroundImmediate("正在启动 VPN...")
-                    serviceScope.launch { startVpnInternal(null) }
+                    val gen = sessionGen.incrementAndGet()
+                    serviceScope.launch { startVpnInternal(null, gen) }
                 }
             }
             VpnIpc.ACTION_START -> {
                 val pid = intent.getStringExtra(VpnIpc.EXTRA_PROFILE_ID)
                 promoteForegroundImmediate("正在启动代理内核...")
-                serviceScope.launch { startVpnInternal(pid) }
+                val gen = sessionGen.incrementAndGet()
+                serviceScope.launch { startVpnInternal(pid, gen) }
             }
             else -> {
-                // Always-On VPN start from system settings
                 promoteForegroundImmediate("正在启动 VPN...")
-                serviceScope.launch { startVpnInternal(null) }
+                val gen = sessionGen.incrementAndGet()
+                serviceScope.launch { startVpnInternal(null, gen) }
             }
         }
         return START_NOT_STICKY
@@ -158,20 +188,26 @@ class ImoVpnService : VpnService() {
 
     override fun onRevoke() {
         coreManager.logSystem("vpn", "系统收回了 VPN 权限，正在停止服务")
-        serviceScope.launch { stopVpnInternal(stopSelfAfter = true) }
+        requestStopVpn(stopSelfAfter = true, errorOverride = null)
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopVpnSync(errorOverride = null)
+        try {
+            unregisterReceiver(stopReceiver)
+        } catch (_: Exception) {
+        }
+        teardownResourcesFast(allowHardKill = false)
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun startVpnInternal(requestedProfileId: String?) {
-        synchronized(startStopLock) {
+    private fun startVpnInternal(requestedProfileId: String?, gen: Long) {
+        synchronized(startLock) {
+            if (sessionGen.get() != gen) return
             try {
-                stopVpnResourcesOnly()
+                teardownResourcesFast(allowHardKill = false)
+                if (sessionGen.get() != gen) return
 
                 val rawState = repo.loadRawState()
                 val viewResp = NativeBridge.json.decodeFromString<ViewStateResponse>(
@@ -210,10 +246,12 @@ class ImoVpnService : VpnService() {
                     "启动节点: ${targetProfile.name} | 核心: ${plan.primaryCore} | 链路: $hopsSummary"
                 )
 
-                // 1. Start core engine process(es) and wait for local SOCKS5 port
                 coreManager.startProcesses(plan.processes)
+                if (sessionGen.get() != gen) {
+                    coreManager.stopAll()
+                    return
+                }
 
-                // 2. Establish Android VpnService TUN interface
                 val prefs = repo.loadAndroidPrefs()
                 val mtu = plan.tunMtu.coerceIn(1280, 9000)
                 val builder = Builder()
@@ -233,7 +271,6 @@ class ImoVpnService : VpnService() {
                     builder.setMetered(false)
                 }
 
-                // Loop prevention + Per-App Proxy rules
                 if (prefs.perAppMode == "only" && prefs.perAppPackages.isNotEmpty()) {
                     var addedAny = false
                     for (pkg in prefs.perAppPackages) {
@@ -267,7 +304,6 @@ class ImoVpnService : VpnService() {
                     ?: throw IllegalStateException("建立系统 VPN 隧道失败（请确认已授权 VPN 权限）")
                 vpnInterface = pfd
 
-                // 3. Write hev-socks5-tunnel YAML config and start native tunnel
                 val tproxyFile = File(cacheDir, "imobox_runtime/tproxy.yml").apply {
                     parentFile?.mkdirs()
                 }
@@ -283,6 +319,8 @@ class ImoVpnService : VpnService() {
                       udp: 'udp'
                     misc:
                       task-stack-size: 81920
+                      tcp-read-write-timeout: 60000
+                      udp-read-write-timeout: 30000
                       log-level: warn
                 """.trimIndent()
                 tproxyFile.writeText(tproxyYaml, Charsets.UTF_8)
@@ -290,6 +328,11 @@ class ImoVpnService : VpnService() {
                 val started = TProxyService.TProxyStartService(tproxyFile.absolutePath, pfd.fd)
                 if (!started) {
                     throw IllegalStateException("hev-socks5-tunnel 启动失败")
+                }
+
+                if (sessionGen.get() != gen) {
+                    teardownResourcesFast(allowHardKill = false)
+                    return
                 }
 
                 coreManager.logSystem(
@@ -310,65 +353,112 @@ class ImoVpnService : VpnService() {
                 updateForegroundNotification(runningSnapshot)
                 startStatsPoller()
             } catch (e: Exception) {
+                if (sessionGen.get() != gen) return
                 val msg = e.message ?: e.toString()
                 coreManager.logSystem("vpn", "启动失败: $msg")
-                stopVpnResourcesOnly()
-                updateStatus(
-                    VpnStatusSnapshot(
-                        state = VpnRunState.ERROR,
-                        errorMessage = msg,
-                    )
-                )
-                mainHandler.post {
-                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+                requestStopVpn(stopSelfAfter = true, errorOverride = msg)
             }
         }
     }
 
-    private fun stopVpnInternal(stopSelfAfter: Boolean, errorOverride: String? = null) {
-        stopVpnSync(errorOverride)
-        if (stopSelfAfter) {
-            mainHandler.post {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-        }
-    }
-
-    private fun stopVpnSync(errorOverride: String?) {
-        synchronized(startStopLock) {
-            stopVpnResourcesOnly()
-            val nextState = if (errorOverride != null) VpnRunState.ERROR else VpnRunState.STOPPED
-            updateStatus(
-                VpnStatusSnapshot(
-                    state = nextState,
-                    errorMessage = errorOverride,
-                )
-            )
-            coreManager.logSystem("vpn", errorOverride ?: "VPN 已停止")
-        }
-    }
-
-    private fun stopVpnResourcesOnly() {
+    /**
+     * Never blocks waiting on a potentially wedged start/TProxy thread.
+     * Immediately drops foreground status, closes TUN + kills Go cores first so
+     * hev-socks5-tunnel unblocks immediately, and hard-kills the isolated :vpn process
+     * if native TProxyStopService still fails to join within TPROXY_STOP_TIMEOUT_MS.
+     */
+    private fun requestStopVpn(stopSelfAfter: Boolean, errorOverride: String?) {
+        val stopGen = sessionGen.incrementAndGet()
         statsJob?.cancel()
         statsJob = null
 
-        try {
-            if (TProxyService.TProxyIsRunning()) {
-                TProxyService.TProxyStopService()
+        val nextState = if (errorOverride != null) VpnRunState.ERROR else VpnRunState.STOPPED
+        updateStatus(
+            VpnStatusSnapshot(
+                state = nextState,
+                errorMessage = errorOverride,
+            )
+        )
+        coreManager.logSystem("vpn", errorOverride ?: "正在停止 VPN...")
+
+        mainHandler.post {
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
             }
-        } catch (_: Throwable) {
+            try {
+                getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
+            } catch (_: Exception) {
+            }
         }
 
+        val stopper = Thread({
+            val stuck = teardownResourcesFast(allowHardKill = true)
+            coreManager.logSystem("vpn", errorOverride ?: "VPN 已停止")
+            if (stopSelfAfter && sessionGen.get() == stopGen) {
+                mainHandler.post {
+                    try {
+                        stopSelf()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            if (stuck) {
+                // Force-reclaim hung native lwIP/tun threads in this isolated :vpn process.
+                // Main UI process is completely unaffected and already received STOPPED.
+                try {
+                    Thread.sleep(180L)
+                } catch (_: InterruptedException) {
+                }
+                Process.killProcess(Process.myPid())
+            }
+        }, "imobox-vpn-stopper")
+        stopper.isDaemon = true
+        stopper.start()
+    }
+
+    /**
+     * Returns true if TProxyStopService did not finish within TPROXY_STOP_TIMEOUT_MS.
+     */
+    private fun teardownResourcesFast(allowHardKill: Boolean): Boolean {
+        statsJob?.cancel()
+        statsJob = null
+
+        // 1. Kill Go cores first so all loopback SOCKS5 sockets get instant RST/EOF
+        coreManager.stopAll()
+
+        // 2. Close TUN fd immediately so any blocked tun read wakes up immediately
+        val pfd = vpnInterface
+        vpnInterface = null
         try {
-            vpnInterface?.close()
+            pfd?.close()
         } catch (_: Exception) {
         }
-        vpnInterface = null
 
-        coreManager.stopAll()
+        // 3. Stop hev-socks5-tunnel with a hard timeout (prevents Doze/half-open TCP pthread_join hang)
+        val running = try {
+            TProxyService.TProxyIsRunning()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!running) return false
+
+        val done = AtomicBoolean(false)
+        val t = Thread({
+            try {
+                TProxyService.TProxyStopService()
+            } catch (_: Throwable) {
+            } finally {
+                done.set(true)
+            }
+        }, "imobox-tproxy-stop")
+        t.isDaemon = true
+        t.start()
+        try {
+            t.join(TPROXY_STOP_TIMEOUT_MS)
+        } catch (_: InterruptedException) {
+        }
+        return allowHardKill && !done.get()
     }
 
     private fun startStatsPoller() {
@@ -398,7 +488,10 @@ class ImoVpnService : VpnService() {
                         rxRateBps = rxRate,
                     )
                     currentStatus = updated
-                    broadcastStatus()
+                    // Only push stats over Binder when UI is actively registered (foreground)
+                    if (clients.isNotEmpty()) {
+                        broadcastStatus()
+                    }
                     tick++
                     if (tick % 2 == 0) {
                         updateForegroundNotification(updated)
@@ -415,7 +508,12 @@ class ImoVpnService : VpnService() {
             }
             logLines.addLast(line)
         }
-        broadcastLogs()
+        if (clients.isNotEmpty() && logFlushScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed({
+                logFlushScheduled.set(false)
+                broadcastLogsNow()
+            }, 300L)
+        }
     }
 
     private fun updateStatus(snapshot: VpnStatusSnapshot) {
@@ -434,7 +532,13 @@ class ImoVpnService : VpnService() {
     private fun persistStatus(snapshot: VpnStatusSnapshot) {
         try {
             val f = File(filesDir, "vpn_status.json")
-            f.writeText(NativeBridge.json.encodeToString(snapshot), Charsets.UTF_8)
+            val tmp = File(filesDir, "vpn_status.json.tmp")
+            val payload = NativeBridge.json.encodeToString(snapshot)
+            tmp.writeText(payload, Charsets.UTF_8)
+            if (!tmp.renameTo(f)) {
+                f.writeText(payload, Charsets.UTF_8)
+                tmp.delete()
+            }
         } catch (_: Exception) {
         }
     }
@@ -462,9 +566,9 @@ class ImoVpnService : VpnService() {
         }
     }
 
-    private fun broadcastLogs() {
+    private fun broadcastLogsNow() {
         if (clients.isEmpty()) return
-        val text = snapshotLogsText()
+        val text = snapshotCappedLogsText()
         val dead = mutableListOf<Messenger>()
         for (c in clients) {
             if (!sendLogsTextTo(c, text)) dead.add(c)
@@ -473,7 +577,7 @@ class ImoVpnService : VpnService() {
     }
 
     private fun sendLogsTo(client: Messenger) {
-        sendLogsTextTo(client, snapshotLogsText())
+        sendLogsTextTo(client, snapshotCappedLogsText())
     }
 
     private fun sendLogsTextTo(client: Messenger, text: String): Boolean {
@@ -490,8 +594,15 @@ class ImoVpnService : VpnService() {
         }
     }
 
-    private fun snapshotLogsText(): String = synchronized(logLock) {
-        logLines.joinToString("\n")
+    private fun snapshotCappedLogsText(): String = synchronized(logLock) {
+        if (logLines.isEmpty()) return ""
+        val startIdx = (logLines.size - IPC_MAX_LOG_LINES).coerceAtLeast(0)
+        val joined = logLines.drop(startIdx).joinToString("\n")
+        if (joined.length <= IPC_MAX_LOG_CHARS) {
+            joined
+        } else {
+            joined.takeLast(IPC_MAX_LOG_CHARS)
+        }
     }
 
     private fun createNotificationChannel() {
@@ -522,6 +633,7 @@ class ImoVpnService : VpnService() {
     }
 
     private fun updateForegroundNotification(s: VpnStatusSnapshot) {
+        if (s.state != VpnRunState.RUNNING) return
         val title = if (s.profileName.isNotBlank()) {
             "imoBox · ${s.profileName}"
         } else {
@@ -541,10 +653,11 @@ class ImoVpnService : VpnService() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopIntent = PendingIntent.getService(
+        // Use explicit broadcast PendingIntent so tapping "断开" works reliably even in Doze/background
+        val stopIntent = PendingIntent.getBroadcast(
             this,
             1,
-            Intent(this, ImoVpnService::class.java).apply { action = VpnIpc.ACTION_STOP },
+            Intent(VpnIpc.ACTION_BROADCAST_STOP).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 

@@ -321,8 +321,16 @@ pub fn show_settings_modal(
                         .on_disabled_hover_text("已开启代理或 TUN，请先关闭后再修改内核")
                         .clicked()
                     {
-                        modal.singbox_path = "bin/sing-box.exe".to_string();
-                        modal.xray_path = "bin/xray.exe".to_string();
+                        #[cfg(windows)]
+                        {
+                            modal.singbox_path = "bin/sing-box.exe".to_string();
+                            modal.xray_path = "bin/xray.exe".to_string();
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            modal.singbox_path = "bin/sing-box".to_string();
+                            modal.xray_path = "bin/xray".to_string();
+                        }
                         modal.rule_set_dir = "bin/rules".to_string();
                     }
                     if core_locked {
@@ -337,15 +345,19 @@ pub fn show_settings_modal(
                     RichText::new("支持随时替换为任意官方原版 sing-box / Xray 可执行文件")
                         .color(Palette::TEXT_MUTED),
                 );
+                #[cfg(windows)]
+                let (sb_def_name, xr_def_name) = ("sing-box.exe", "xray.exe");
+                #[cfg(not(windows))]
+                let (sb_def_name, xr_def_name) = ("sing-box", "xray");
                 let sb_ok = backend
                     .shared
                     .paths
-                    .resolve_binary(&modal.singbox_path, "sing-box.exe")
+                    .resolve_binary(&modal.singbox_path, sb_def_name)
                     .exists();
                 let xr_ok = backend
                     .shared
                     .paths
-                    .resolve_binary(&modal.xray_path, "xray.exe")
+                    .resolve_binary(&modal.xray_path, xr_def_name)
                     .exists();
 
                 egui::Grid::new("settings_bin_grid")

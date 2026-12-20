@@ -43,9 +43,10 @@ impl TrayController {
         let icon = generate_status_icon(visual)?;
         let tooltip = build_tooltip(state, running_core);
 
+        let menu_on_left = cfg!(target_os = "macos");
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
+            .with_menu_on_left_click(menu_on_left)
             .with_tooltip(tooltip)
             .with_icon(icon)
             .build()

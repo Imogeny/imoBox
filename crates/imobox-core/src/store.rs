@@ -18,8 +18,23 @@ pub struct AppPaths {
 
 impl AppPaths {
     /// Uses a portable layout next to the executable (or CWD during `cargo run`)
-    /// when writable; otherwise falls back to OS app-data directory.
+    /// when writable; inside a macOS `.app` bundle, always stores writable data under
+    /// `~/Library/Application Support/imoBox` while reading bundled cores from
+    /// `Contents/Resources/bin` so code signatures are never modified.
     pub fn discover() -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(bundle_resources_bin) = Self::detect_macos_bundle_bin() {
+            let base_dir = ProjectDirs::from("com", "imobox", "imoBox")
+                .map(|p| p.data_local_dir().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("/tmp/imoBox"));
+            return Self {
+                data_dir: base_dir.join("data"),
+                runtime_dir: base_dir.join("runtime"),
+                bin_dir: bundle_resources_bin,
+                root_dir: base_dir,
+            };
+        }
+
         let base_dir = Self::detect_portable_root().unwrap_or_else(|| {
             ProjectDirs::from("com", "imobox", "imoBox")
                 .map(|p| p.data_local_dir().to_path_buf())
@@ -32,6 +47,20 @@ impl AppPaths {
             bin_dir: base_dir.join("bin"),
             root_dir: base_dir,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn detect_macos_bundle_bin() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let macos_dir = exe.parent()?;
+        if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+            return None;
+        }
+        let contents_dir = macos_dir.parent()?;
+        if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+            return None;
+        }
+        Some(contents_dir.join("Resources").join("bin"))
     }
 
     fn detect_portable_root() -> Option<PathBuf> {
@@ -62,9 +91,13 @@ impl AppPaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
-        for dir in [&self.data_dir, &self.runtime_dir, &self.bin_dir] {
+        for dir in [&self.data_dir, &self.runtime_dir] {
             fs::create_dir_all(dir)
                 .map_err(|e| CoreError::Storage(format!("failed to create {}: {e}", dir.display())))?;
+        }
+        // `bin_dir` may live inside a read-only macOS `.app/Contents/Resources/bin`; ignore create error if already present
+        if !self.bin_dir.exists() {
+            let _ = fs::create_dir_all(&self.bin_dir);
         }
         Ok(())
     }

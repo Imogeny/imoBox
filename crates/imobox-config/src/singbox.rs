@@ -391,20 +391,22 @@ pub fn build_primary_config_ex(
     })];
 
     if enable_tun {
-        inbounds.push(json!({
-            "type": "tun",
-            "tag": "tun-in",
-            "interface_name": "imobox-tun",
-            "address": ["172.19.0.1/30"],
-            "mtu": settings.tun_mtu,
-            "auto_route": true,
-            "strict_route": true,
-            "stack": settings.tun_stack,
-            "route_exclude_address": [
-                "127.0.0.0/8",
-                "::1/128"
-            ]
-        }));
+        let mut tun = Map::new();
+        tun.insert("type".into(), json!("tun"));
+        tun.insert("tag".into(), json!("tun-in"));
+        // macOS Darwin utun requires `utun[0-9]*` naming; omit to let sing-box auto-allocate free utunX.
+        #[cfg(not(target_os = "macos"))]
+        tun.insert("interface_name".into(), json!("imobox-tun"));
+        tun.insert("address".into(), json!(["172.19.0.1/30"]));
+        tun.insert("mtu".into(), json!(settings.tun_mtu));
+        tun.insert("auto_route".into(), json!(true));
+        tun.insert("strict_route".into(), json!(true));
+        tun.insert("stack".into(), json!(settings.tun_stack));
+        tun.insert(
+            "route_exclude_address".into(),
+            json!(["127.0.0.0/8", "::1/128"]),
+        );
+        inbounds.push(Value::Object(tun));
     }
 
     let mut all_outbounds = outbounds;

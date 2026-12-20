@@ -6,6 +6,7 @@ object VpnIpc {
     const val ACTION_START = "com.imobox.android.vpn.START"
     const val ACTION_STOP = "com.imobox.android.vpn.STOP"
     const val ACTION_TOGGLE = "com.imobox.android.vpn.TOGGLE"
+    const val ACTION_BROADCAST_STOP = "com.imobox.android.vpn.BROADCAST_STOP"
 
     const val EXTRA_PROFILE_ID = "profile_id"
 

@@ -26,12 +26,22 @@
 ## 快速开始
 
 ### Windows x64
-1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.0-win64.zip` 并解压到任意英文路径。
+1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.1-win64.zip` 并解压到任意英文路径。
 2. 压缩包内已附带从官方源码编译的 `bin/sing-box.exe`（v1.14.5）与 `bin/xray.exe`（v26.11.9），双击 `imobox.exe` 即可直接运行（便携模式，配置保存在同目录 `data/state.json`）。
 3. 如需开启 **TUN 模式**，可在「设置 → TUN 模式」点击「以管理员身份重启」，即可通过热键或托盘无弹窗秒切 TUN。
 
+### macOS（Apple Silicon M1–M4+ & Intel 白苹果，macOS 13+）
+1. 前往 [Releases](../../releases) 下载对应架构的 `.dmg`：
+   - Apple Silicon（M1/M2/M3/M4）：`imoBox-v0.2.1-macos-arm64.dmg`
+   - Intel Mac：`imoBox-v0.2.1-macos-x64.dmg`
+2. 打开 `.dmg` 将 `imoBox.app` 拖入 `Applications` 文件夹（已内置官方原版 `sing-box` 与 `Xray` 并完成 Ad-Hoc 签名，**无需关闭 SIP**，数据保存在 `~/Library/Application Support/imoBox/`）。
+3. 开源免费版未购买 Apple 公证证书，macOS 15 Sequoia+ 白苹果首次运行如遇 Gatekeeper 提示，任选以下一种方式放行即可：
+   - **终端一键放行（推荐）**：`xattr -cr /Applications/imoBox.app`
+   - **图形界面放行**：尝试打开后前往「系统设置 → 隐私与安全性」，底部点击 **仍要打开**。
+4. 系统代理免密码开箱即用；如需开启 **TUN (`utun`) 模式**，在「设置 → TUN 模式」点击「以管理员身份重启」并通过 Touch ID / 密码授权即可。
+
 ### Android 15–17（arm64-v8a，兼容 Android 10+）
-1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.0-android-arm64.apk` 并直接安装。
+1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.1-android-arm64.apk` 并直接安装。
 2. APK 内已封装 16 KB 内存页对齐的官方 `sing-box`（v1.14.5）、`Xray-core`（v26.11.9）、`hev-socks5-tunnel` 及 Rust 共享引擎 `libimobox_ffi.so`。
 3. 首次点击连接时授权系统 VPN 权限，即可在通知栏或下拉快捷开关（Tile）一键启停。
 

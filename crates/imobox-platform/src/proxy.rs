@@ -138,7 +138,82 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::process::Command;
+
+    use crate::PlatformError;
+
+    const NETWORKSETUP: &str = "/usr/sbin/networksetup";
+
+    fn list_active_services() -> Result<Vec<String>, PlatformError> {
+        let out = Command::new(NETWORKSETUP)
+            .arg("-listallnetworkservices")
+            .output()
+            .map_err(|e| PlatformError::SystemProxy(format!("networksetup failed: {e}")))?;
+        if !out.status.success() {
+            return Err(PlatformError::SystemProxy(format!(
+                "networksetup -listallnetworkservices exited {}",
+                out.status
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let services: Vec<String> = stdout
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('*'))
+            .map(str::to_string)
+            .collect();
+        Ok(services)
+    }
+
+    fn run_ns(args: &[&str]) {
+        let _ = Command::new(NETWORKSETUP).args(args).output();
+    }
+
+    pub fn enable_system_proxy(host: &str, port: u16, _bypass: &str) -> Result<(), PlatformError> {
+        let services = list_active_services()?;
+        if services.is_empty() {
+            return Err(PlatformError::SystemProxy(
+                "未找到可用的 macOS 网络服务".to_string(),
+            ));
+        }
+        let port_str = port.to_string();
+        for svc in &services {
+            run_ns(&["-setwebproxy", svc, host, &port_str]);
+            run_ns(&["-setsecurewebproxy", svc, host, &port_str]);
+            run_ns(&["-setsocksfirewallproxy", svc, host, &port_str]);
+            run_ns(&["-setwebproxystate", svc, "on"]);
+            run_ns(&["-setsecurewebproxystate", svc, "on"]);
+            run_ns(&["-setsocksfirewallproxystate", svc, "on"]);
+            run_ns(&[
+                "-setproxybypassdomains",
+                svc,
+                "localhost",
+                "127.0.0.1",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "*.local",
+                "169.254/16",
+            ]);
+        }
+        Ok(())
+    }
+
+    pub fn disable_system_proxy() -> Result<(), PlatformError> {
+        let services = list_active_services()?;
+        for svc in &services {
+            run_ns(&["-setwebproxystate", svc, "off"]);
+            run_ns(&["-setsecurewebproxystate", svc, "off"]);
+            run_ns(&["-setsocksfirewallproxystate", svc, "off"]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use crate::PlatformError;
 
