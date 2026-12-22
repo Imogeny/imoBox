@@ -590,6 +590,13 @@ fun PerAppProxyDialog(
                 }
 
                 if (mode != "all") {
+                    if (mode == "only") {
+                        Text(
+                            "提示：使用 Google Play 下载/更新时，请勾选下方「显示系统应用」并同时选中「下载管理程序」与「Google Play 服务」。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },

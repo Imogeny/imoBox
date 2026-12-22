@@ -1,6 +1,10 @@
 package com.imobox.android.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +68,7 @@ fun SettingsScreen(
     onRequestExportState: () -> Unit,
     onRequestImportState: () -> Unit,
 ) {
+    val context = LocalContext.current
     val s = viewState.settings
     var mixedPort by remember { mutableStateOf(s.mixedPort.toString()) }
     var tunMtu by remember { mutableStateOf(s.tunMtu.toString()) }
@@ -306,6 +311,22 @@ fun SettingsScreen(
                 Text("内置官方内核：sing-box v1.14.5 · Xray-core v26.11.9", style = MaterialTheme.typography.bodySmall)
                 Text("TUN 引擎：hev-socks5-tunnel (独立 :vpn 进程 · specialUse)", style = MaterialTheme.typography.bodySmall)
                 Text("当前系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null),
+                            )
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("系统应用详情（省电无限制 / 自启动保活）")
+                }
             }
         }
 

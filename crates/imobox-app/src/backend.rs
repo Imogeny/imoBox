@@ -743,6 +743,21 @@ async fn backend_loop(
                             let st = shared.state.lock().unwrap().clone();
                             match engine.start(&st, pid).await {
                                 Ok(snap) => {
+                                    if st.settings.system_proxy_enabled {
+                                        if let Err(e) = enable_system_proxy(
+                                            "127.0.0.1",
+                                            snap.http_port,
+                                            &st.settings.proxy_bypass,
+                                        ) {
+                                            shared.logs.push(
+                                                "proxy",
+                                                LogLevel::Warn,
+                                                format!("同步系统代理端口失败: {e}"),
+                                            );
+                                        } else {
+                                            shared.state.lock().unwrap().settings.dirty_system_proxy = true;
+                                        }
+                                    }
                                     let msg = if enable {
                                         format!("TUN 模式已开启 ({})", snap.profile_name)
                                     } else {
@@ -774,10 +789,20 @@ async fn backend_loop(
                         if matches!(engine.status(), EngineStatus::Running(_)) {
                             if let Some(pid) = sel {
                                 let st = shared.state.lock().unwrap().clone();
-                                if let Err(e) = engine.start(&st, pid).await {
-                                    shared.set_toast(format!("重载路由失败: {e}"), true, false);
-                                } else {
-                                    shared.set_toast(format!("路由模式: {}", mode.label_zh()), false, false);
+                                match engine.start(&st, pid).await {
+                                    Ok(snap) => {
+                                        if st.settings.system_proxy_enabled {
+                                            let _ = enable_system_proxy(
+                                                "127.0.0.1",
+                                                snap.http_port,
+                                                &st.settings.proxy_bypass,
+                                            );
+                                        }
+                                        shared.set_toast(format!("路由模式: {}", mode.label_zh()), false, false);
+                                    }
+                                    Err(e) => {
+                                        shared.set_toast(format!("重载路由失败: {e}"), true, false);
+                                    }
                                 }
                             }
                         } else {
@@ -794,7 +819,15 @@ async fn backend_loop(
                         if matches!(engine.status(), EngineStatus::Running(_)) {
                             if let Some(pid) = sel {
                                 let st = shared.state.lock().unwrap().clone();
-                                let _ = engine.start(&st, pid).await;
+                                if let Ok(snap) = engine.start(&st, pid).await {
+                                    if st.settings.system_proxy_enabled {
+                                        let _ = enable_system_proxy(
+                                            "127.0.0.1",
+                                            snap.http_port,
+                                            &st.settings.proxy_bypass,
+                                        );
+                                    }
+                                }
                             }
                         }
                         shared.set_toast(format!("内核日志级别已设为: {level}"), false, false);

@@ -163,11 +163,13 @@ pub extern "system" fn Java_com_imobox_android_bridge_NativeBridge_compileAndroi
     state_json: JString,
     profile_id: JString,
     base_port: jint,
+    asset_dir: JString,
 ) -> jstring {
     let st = get_str(&mut env, state_json);
     let pid = get_str(&mut env, profile_id);
+    let ad = get_str(&mut env, asset_dir);
     let bp = base_port.clamp(1024, 65000) as u16;
-    to_jstring(&mut env, &api::compile_android_plan_json(&st, &pid, bp))
+    to_jstring(&mut env, &api::compile_android_plan_json(&st, &pid, bp, &ad))
 }
 
 #[no_mangle]

@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-use imobox_config::{compile_android_plan, compile_plan};
+use imobox_config::{compile_android_plan, compile_android_plan_with_assets, compile_plan};
 use imobox_core::{
     AppState, CoreType, Group, NodeConfig, Profile, ProtocolConfig, TlsConfig, TransportConfig,
 };
@@ -156,6 +156,38 @@ fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
     .unwrap();
     assert_eq!(plan_and_xr.processes.len(), 1);
 
+    // Verify Xray Android config fixes: routeOnly sniffing, dns-direct rule, Google .cn proxy rule, 0.0.0.0/8 block, KeepAlive
+    let xr_cfg = &plan_and_xr.processes[0].config;
+    assert_eq!(xr_cfg["inbounds"][0]["sniffing"]["routeOnly"], true);
+    assert_eq!(xr_cfg["dns"]["disableFallbackIfMatch"], true);
+    assert_eq!(xr_cfg["dns"]["serveStale"], true);
+    let xr_rules = xr_cfg["routing"]["rules"].as_array().unwrap();
+    assert!(xr_rules.iter().any(|r| {
+        r["inboundTag"] == serde_json::json!(["dns-direct"]) && r["outboundTag"] == "direct"
+    }));
+    assert!(xr_rules.iter().any(|r| {
+        r["ip"] == serde_json::json!(["0.0.0.0/8"]) && r["outboundTag"] == "block"
+    }));
+
+    // Test 7-8: Android plans WITH bundled geo assets + domain-based DoH in sing-box
+    let android_assets_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../android/app/src/main/assets/rules");
+    let assets_opt = android_assets_dir.exists().then_some(android_assets_dir.as_path());
+
+    let mut domain_doh_state = state.clone();
+    domain_doh_state.settings.dns_remote = "https://dns.google/dns-query".into();
+    domain_doh_state.settings.dns_direct = "https://dns.alidns.com/dns-query".into();
+    let plan_and_sb_geo = compile_android_plan_with_assets(&domain_doh_state, sb_id, assets_opt, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+    let plan_and_xr_geo = compile_android_plan_with_assets(&state, xr_id, assets_opt, || {
+        port += 1;
+        Ok(port)
+    })
+    .unwrap();
+
     let plan_and_cross = compile_android_plan(&state, cross_id, || {
         port += 1;
         Ok(port)
@@ -169,6 +201,8 @@ fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
         ("cross_tun", plan_cross),
         ("android_sb", plan_and_sb),
         ("android_xr", plan_and_xr),
+        ("android_sb_geo", plan_and_sb_geo),
+        ("android_xr_geo", plan_and_xr_geo),
         ("android_cross", plan_and_cross),
     ] {
         for spec in &plan.processes {
@@ -194,9 +228,12 @@ fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
                 }
                 CoreType::Xray => {
                     if let Some(bin) = &xr_bin {
-                        let out = Command::new(bin)
-                            .args(["run", "-test", "-c"])
-                            .arg(&file)
+                        let mut cmd = Command::new(bin);
+                        cmd.args(["run", "-test", "-c"]).arg(&file);
+                        if let Some(dir) = assets_opt {
+                            cmd.env("XRAY_LOCATION_ASSET", dir);
+                        }
+                        let out = cmd
                             .output()
                             .expect("failed executing xray run -test");
                         assert!(

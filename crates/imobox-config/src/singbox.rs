@@ -348,6 +348,63 @@ pub fn build_bridge_segment_config(
     })
 }
 
+const GOOGLE_PROXY_SUFFIXES: &[&str] = &[
+    ".googleapis.cn",
+    ".google.cn",
+    ".gstatic.cn",
+    ".gvt1.com",
+    ".xn--ngstr-lra8j.com",
+    ".googleapis.com",
+    ".gstatic.com",
+    ".google.com",
+];
+
+const CN_FALLBACK_SUFFIXES: &[&str] = &[
+    ".cn",
+    ".baidu.com",
+    ".bdstatic.com",
+    ".qq.com",
+    ".weixin.qq.com",
+    ".wechat.com",
+    ".tencent.com",
+    ".gtimg.com",
+    ".qpic.cn",
+    ".taobao.com",
+    ".tmall.com",
+    ".alicdn.com",
+    ".alipay.com",
+    ".aliyun.com",
+    ".jd.com",
+    ".360buyimg.com",
+    ".bilibili.com",
+    ".bilivideo.com",
+    ".hdslb.com",
+    ".xiaomi.com",
+    ".mi.com",
+    ".miui.com",
+    ".xiaomixiaoai.com",
+    ".douyin.com",
+    ".bytedance.com",
+    ".byteimg.com",
+    ".toutiao.com",
+    ".weibo.com",
+    ".zhihu.com",
+    ".163.com",
+    ".126.net",
+    ".netease.com",
+    ".meituan.com",
+    ".pinduoduo.com",
+    ".kuaishou.com",
+    ".amap.com",
+    ".huawei.com",
+    ".oppo.com",
+    ".vivo.com",
+    ".iqiyi.com",
+    ".youku.com",
+    ".douban.com",
+    ".csdn.net",
+];
+
 /// Builds a full user-facing sing-box 1.12+ config (used both for primary sing-box
 /// and for sing-box TUN gateway forwarding to Xray).
 pub fn build_primary_config(
@@ -415,6 +472,7 @@ pub fn build_primary_config_ex(
     let mut route_rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
+        json!({ "ip_cidr": ["0.0.0.0/8"], "action": "reject" }),
         json!({ "ip_is_private": true, "outbound": "direct" }),
     ];
 
@@ -437,10 +495,17 @@ pub fn build_primary_config_ex(
     }
 
     let mut rule_sets: Vec<Value> = Vec::new();
+    let mut has_geosite_cn = false;
     let final_tag = match settings.routing_mode {
         RoutingMode::Direct => "direct",
         RoutingMode::Global => final_proxy_tag,
         RoutingMode::BypassCn => {
+            // Keep Google/Play `.cn` endpoints on proxy before matching `geosite-cn` / `.cn`
+            route_rules.push(json!({
+                "domain_suffix": GOOGLE_PROXY_SUFFIXES,
+                "outbound": final_proxy_tag
+            }));
+
             let mut has_srs = false;
             if let Some(dir) = rule_set_dir {
                 let geosite_cn = dir.join("geosite-cn.srs");
@@ -454,6 +519,7 @@ pub fn build_primary_config_ex(
                         "path": geosite_cn.to_string_lossy()
                     }));
                     rs_tags.push("geosite-cn");
+                    has_geosite_cn = true;
                     has_srs = true;
                 }
                 if geoip_cn.exists() {
@@ -476,7 +542,7 @@ pub fn build_primary_config_ex(
             if !has_srs {
                 // Lightweight built-in fallback when .srs files are not installed yet
                 route_rules.push(json!({
-                    "domain_suffix": [".cn", ".baidu.com", ".qq.com", ".weixin.qq.com", ".taobao.com", ".tmall.com", ".jd.com", ".bilibili.com", ".zhihu.com", ".163.com", ".aliyun.com"],
+                    "domain_suffix": CN_FALLBACK_SUFFIXES,
                     "outbound": "direct"
                 }));
             }
@@ -495,7 +561,7 @@ pub fn build_primary_config_ex(
     }
     route.insert("final".into(), json!(final_tag));
 
-    let dns = build_dns_config(settings, final_proxy_tag);
+    let dns = build_dns_config(settings, final_proxy_tag, has_geosite_cn);
 
     json!({
         "log": {
@@ -509,17 +575,47 @@ pub fn build_primary_config_ex(
     })
 }
 
-fn build_dns_server(tag: &str, addr: &str, detour: Option<&str>) -> Value {
+fn is_ip_host(host: &str) -> bool {
+    host.trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+}
+
+fn dns_addr_needs_domain_resolver(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix("https://") {
+        let hp = rest.split_once('/').map(|(h, _)| h).unwrap_or(rest);
+        split_dns_host_port(hp, 443).0
+    } else if let Some(rest) = trimmed.strip_prefix("tls://") {
+        split_dns_host_port(rest, 853).0
+    } else {
+        let raw = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
+        split_dns_host_port(raw, 53).0
+    };
+    !host.is_empty() && !is_ip_host(&host)
+}
+
+fn build_dns_server(
+    tag: &str,
+    addr: &str,
+    detour: Option<&str>,
+    domain_resolver: Option<&str>,
+) -> Value {
     let trimmed = addr.trim();
     let mut obj = Map::new();
     obj.insert("tag".into(), json!(tag));
 
+    let mut host_is_domain = false;
     if let Some(rest) = trimmed.strip_prefix("https://") {
         let (host_port, path) = match rest.split_once('/') {
             Some((hp, p)) => (hp, format!("/{p}")),
             None => (rest, "/dns-query".to_string()),
         };
         let (host, port) = split_dns_host_port(host_port, 443);
+        host_is_domain = !is_ip_host(&host);
         obj.insert("type".into(), json!("https"));
         obj.insert("server".into(), json!(host));
         if port != 443 {
@@ -530,6 +626,7 @@ fn build_dns_server(tag: &str, addr: &str, detour: Option<&str>) -> Value {
         }
     } else if let Some(rest) = trimmed.strip_prefix("tls://") {
         let (host, port) = split_dns_host_port(rest, 853);
+        host_is_domain = !is_ip_host(&host);
         obj.insert("type".into(), json!("tls"));
         obj.insert("server".into(), json!(host));
         if port != 853 {
@@ -540,10 +637,17 @@ fn build_dns_server(tag: &str, addr: &str, detour: Option<&str>) -> Value {
     } else {
         let raw = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
         let (host, port) = split_dns_host_port(raw, 53);
+        host_is_domain = !is_ip_host(&host);
         obj.insert("type".into(), json!("udp"));
         obj.insert("server".into(), json!(host));
         if port != 53 {
             obj.insert("server_port".into(), json!(port));
+        }
+    }
+
+    if host_is_domain {
+        if let Some(dr) = domain_resolver {
+            obj.insert("domain_resolver".into(), json!(dr));
         }
     }
 
@@ -571,18 +675,55 @@ fn split_dns_host_port(input: &str, default_port: u16) -> (String, u16) {
     (input.to_string(), default_port)
 }
 
-fn build_dns_config(settings: &AppSettings, proxy_tag: &str) -> Value {
-    let servers = vec![
-        build_dns_server("dns-remote", &settings.dns_remote, Some(proxy_tag)),
-        build_dns_server("dns-direct", &settings.dns_direct, None),
+fn build_dns_config(settings: &AppSettings, proxy_tag: &str, has_geosite_cn: bool) -> Value {
+    let direct_needs_bootstrap = dns_addr_needs_domain_resolver(&settings.dns_direct);
+    let remote_resolver = if direct_needs_bootstrap {
+        "dns-bootstrap"
+    } else {
+        "dns-direct"
+    };
+
+    let mut servers = vec![
+        build_dns_server(
+            "dns-remote",
+            &settings.dns_remote,
+            Some(proxy_tag),
+            Some(remote_resolver),
+        ),
+        build_dns_server(
+            "dns-direct",
+            &settings.dns_direct,
+            None,
+            direct_needs_bootstrap.then_some("dns-bootstrap"),
+        ),
     ];
+    if direct_needs_bootstrap {
+        servers.push(json!({
+            "tag": "dns-bootstrap",
+            "type": "udp",
+            "server": "223.5.5.5"
+        }));
+    }
 
     let mut rules: Vec<Value> = Vec::new();
     if settings.routing_mode == RoutingMode::BypassCn {
+        // Keep Google/Play `.cn` DNS resolution on remote proxy DNS before `geosite-cn` / `.cn`
         rules.push(json!({
-            "domain_suffix": [".cn"],
-            "server": "dns-direct"
+            "domain_suffix": GOOGLE_PROXY_SUFFIXES,
+            "server": "dns-remote"
         }));
+
+        if has_geosite_cn {
+            rules.push(json!({
+                "rule_set": ["geosite-cn"],
+                "server": "dns-direct"
+            }));
+        } else {
+            rules.push(json!({
+                "domain_suffix": CN_FALLBACK_SUFFIXES,
+                "server": "dns-direct"
+            }));
+        }
     }
 
     let final_dns = match settings.routing_mode {

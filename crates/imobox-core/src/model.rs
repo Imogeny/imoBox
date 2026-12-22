@@ -495,7 +495,7 @@ fn default_mixed_port() -> u16 {
     20808
 }
 fn default_tun_mtu() -> u16 {
-    9000
+    1500
 }
 fn default_tun_stack() -> String {
     "mixed".to_string()

@@ -11,6 +11,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -42,6 +46,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -77,6 +82,11 @@ class ImoVpnService : VpnService() {
     private var statsJob: Job? = null
     private val sessionGen = AtomicLong(0L)
     private val startLock = Any()
+    private val stopInFlight = AtomicBoolean(false)
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val underlyingNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -205,6 +215,7 @@ class ImoVpnService : VpnService() {
     private fun startVpnInternal(requestedProfileId: String?, gen: Long) {
         synchronized(startLock) {
             if (sessionGen.get() != gen) return
+            stopInFlight.set(false)
             try {
                 teardownResourcesFast(allowHardKill = false)
                 if (sessionGen.get() != gen) return
@@ -234,7 +245,13 @@ class ImoVpnService : VpnService() {
                     )
                 )
 
-                val planStr = NativeBridge.compileAndroidPlanJson(rawState, targetProfile.id, 20900)
+                val rulesDir = coreManager.ensureRulesExtracted()
+                val planStr = NativeBridge.compileAndroidPlanJson(
+                    rawState,
+                    targetProfile.id,
+                    20900,
+                    rulesDir.absolutePath,
+                )
                 val plan = NativeBridge.json.decodeFromString<AndroidPlanResponse>(planStr)
                 if (!plan.ok) {
                     throw IllegalStateException(plan.error ?: "配置编译失败")
@@ -303,6 +320,7 @@ class ImoVpnService : VpnService() {
                 val pfd = builder.establish()
                     ?: throw IllegalStateException("建立系统 VPN 隧道失败（请确认已授权 VPN 权限）")
                 vpnInterface = pfd
+                startNetworkMonitor()
 
                 val tproxyFile = File(cacheDir, "imobox_runtime/tproxy.yml").apply {
                     parentFile?.mkdirs()
@@ -368,6 +386,13 @@ class ImoVpnService : VpnService() {
      * if native TProxyStopService still fails to join within TPROXY_STOP_TIMEOUT_MS.
      */
     private fun requestStopVpn(stopSelfAfter: Boolean, errorOverride: String?) {
+        if (errorOverride == null && currentStatus.state == VpnRunState.STOPPED) {
+            return
+        }
+        if (!stopInFlight.compareAndSet(false, true)) {
+            return
+        }
+
         val stopGen = sessionGen.incrementAndGet()
         statsJob?.cancel()
         statsJob = null
@@ -393,28 +418,116 @@ class ImoVpnService : VpnService() {
         }
 
         val stopper = Thread({
-            val stuck = teardownResourcesFast(allowHardKill = true)
-            coreManager.logSystem("vpn", errorOverride ?: "VPN 已停止")
-            if (stopSelfAfter && sessionGen.get() == stopGen) {
-                mainHandler.post {
-                    try {
-                        stopSelf()
-                    } catch (_: Exception) {
+            try {
+                val stuck = teardownResourcesFast(allowHardKill = true)
+                coreManager.logSystem("vpn", errorOverride ?: "VPN 已停止")
+                if (stopSelfAfter && sessionGen.get() == stopGen) {
+                    mainHandler.post {
+                        try {
+                            stopSelf()
+                        } catch (_: Exception) {
+                        }
                     }
                 }
-            }
-            if (stuck) {
-                // Force-reclaim hung native lwIP/tun threads in this isolated :vpn process.
-                // Main UI process is completely unaffected and already received STOPPED.
-                try {
-                    Thread.sleep(180L)
-                } catch (_: InterruptedException) {
+                if (stuck) {
+                    // Force-reclaim hung native lwIP/tun threads in this isolated :vpn process.
+                    // Main UI process is completely unaffected and already received STOPPED.
+                    try {
+                        Thread.sleep(180L)
+                    } catch (_: InterruptedException) {
+                    }
+                    Process.killProcess(Process.myPid())
                 }
-                Process.killProcess(Process.myPid())
+            } finally {
+                stopInFlight.set(false)
             }
         }, "imobox-vpn-stopper")
         stopper.isDaemon = true
         stopper.start()
+    }
+
+    private fun startNetworkMonitor() {
+        stopNetworkMonitor()
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            connectivityManager = cm
+            underlyingNetworks.clear()
+
+            val active = cm.activeNetwork
+            if (active != null) {
+                val caps = cm.getNetworkCapabilities(active)
+                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    underlyingNetworks[active] = caps
+                }
+            }
+            refreshUnderlyingNetworks()
+
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val caps = cm.getNetworkCapabilities(network)
+                    if (caps != null) {
+                        underlyingNetworks[network] = caps
+                        refreshUnderlyingNetworks()
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        underlyingNetworks[network] = caps
+                        refreshUnderlyingNetworks()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    underlyingNetworks.remove(network)
+                    refreshUnderlyingNetworks()
+                }
+            }
+            networkCallback = cb
+            cm.registerNetworkCallback(request, cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopNetworkMonitor() {
+        val cb = networkCallback
+        networkCallback = null
+        val cm = connectivityManager
+        connectivityManager = null
+        underlyingNetworks.clear()
+        if (cb != null && cm != null) {
+            try {
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun refreshUnderlyingNetworks() {
+        if (vpnInterface == null) return
+        try {
+            val ordered = underlyingNetworks.entries
+                .sortedBy { (_, caps) ->
+                    when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                        else -> 3
+                    }
+                }
+                .map { it.key }
+                .toTypedArray()
+            if (ordered.isNotEmpty()) {
+                setUnderlyingNetworks(ordered)
+            } else {
+                setUnderlyingNetworks(null)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -423,6 +536,7 @@ class ImoVpnService : VpnService() {
     private fun teardownResourcesFast(allowHardKill: Boolean): Boolean {
         statsJob?.cancel()
         statsJob = null
+        stopNetworkMonitor()
 
         // 1. Kill Go cores first so all loopback SOCKS5 sockets get instant RST/EOF
         coreManager.stopAll()

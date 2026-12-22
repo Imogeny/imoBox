@@ -1,6 +1,7 @@
 package com.imobox.android.vpn
 
 import android.content.Context
+import com.imobox.android.BuildConfig
 import com.imobox.android.bridge.NativeBridge
 import com.imobox.android.bridge.PlanProcessDto
 import java.io.File
@@ -18,7 +19,67 @@ class CoreProcessManager(
 ) {
     private val running = CopyOnWriteArrayList<ManagedProc>()
     private val runtimeDir = File(context.cacheDir, "imobox_runtime").apply { mkdirs() }
+    private val rulesDir = File(context.filesDir, "rules").apply { mkdirs() }
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    companion object {
+        private val BUNDLED_RULE_FILES = listOf(
+            "geoip.dat",
+            "geosite.dat",
+            "geoip-cn.srs",
+            "geosite-cn.srs",
+        )
+    }
+
+    /**
+     * Extracts bundled geoip/geosite rules from APK assets into persistent `filesDir/rules`
+     * on first launch or after an app upgrade.
+     */
+    fun ensureRulesExtracted(): File {
+        rulesDir.mkdirs()
+        val versionStamp = File(rulesDir, ".version")
+        val targetStamp = "${BuildConfig.VERSION_CODE}:${BuildConfig.VERSION_NAME}"
+        val stampMatches = try {
+            versionStamp.exists() && versionStamp.readText(Charsets.UTF_8).trim() == targetStamp
+        } catch (_: Exception) {
+            false
+        }
+        val allPresent = BUNDLED_RULE_FILES.all { name ->
+            val f = File(rulesDir, name)
+            f.exists() && f.length() > 0L
+        }
+        if (stampMatches && allPresent) {
+            return rulesDir
+        }
+
+        var extractedCount = 0
+        for (name in BUNDLED_RULE_FILES) {
+            try {
+                val dst = File(rulesDir, name)
+                val tmp = File(rulesDir, "$name.tmp")
+                context.assets.open("rules/$name").use { input ->
+                    tmp.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+                if (!tmp.renameTo(dst)) {
+                    tmp.copyTo(dst, overwrite = true)
+                    tmp.delete()
+                }
+                extractedCount++
+            } catch (e: Exception) {
+                logSystem("engine", "释放规则文件 $name 失败: ${e.message}")
+            }
+        }
+        if (extractedCount == BUNDLED_RULE_FILES.size) {
+            try {
+                versionStamp.writeText(targetStamp, Charsets.UTF_8)
+            } catch (_: Exception) {
+            }
+            logSystem("engine", "已就绪内置大陆分流规则 ($extractedCount 项)")
+        }
+        return rulesDir
+    }
 
     private data class ManagedProc(
         val id: String,
@@ -63,7 +124,7 @@ class CoreProcessManager(
                 .redirectErrorStream(true)
             pb.environment()["GOGC"] = "30"
             pb.environment()["GOMEMLIMIT"] = memLimit
-            pb.environment()["XRAY_LOCATION_ASSET"] = runtimeDir.absolutePath
+            pb.environment()["XRAY_LOCATION_ASSET"] = rulesDir.absolutePath
 
             val proc = pb.start()
             val managedRef = arrayOfNulls<ManagedProc>(1)

@@ -272,6 +272,20 @@ where
 pub fn compile_android_plan<F>(
     state: &AppState,
     profile_id: Uuid,
+    alloc_port: F,
+) -> Result<ExecutionPlan, ConfigError>
+where
+    F: FnMut() -> Result<u16, ConfigError>,
+{
+    compile_android_plan_with_assets(state, profile_id, None, alloc_port)
+}
+
+/// Compiles a profile for Android with an optional `asset_dir` containing bundled
+/// `geoip-cn.srs`/`geosite-cn.srs` (sing-box) and `geoip.dat`/`geosite.dat` (Xray).
+pub fn compile_android_plan_with_assets<F>(
+    state: &AppState,
+    profile_id: Uuid,
+    asset_dir: Option<&Path>,
     mut alloc_port: F,
 ) -> Result<ExecutionPlan, ConfigError>
 where
@@ -284,6 +298,18 @@ where
 
     let hop_summary: Vec<(String, CoreType)> =
         hops.iter().map(|h| (h.name.clone(), h.core)).collect();
+
+    let server_domains: Vec<String> = hops
+        .iter()
+        .map(|h| h.node.server.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.trim_matches(|c| c == '[' || c == ']')
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+        })
+        .map(str::to_string)
+        .collect();
 
     let uses_xtls_vision = hops.iter().any(|h| {
         matches!(
@@ -353,7 +379,7 @@ where
                 &final_exit_tag,
                 false,
                 &[],
-                None,
+                asset_dir,
                 uses_xtls_vision,
                 false,
             );
@@ -375,9 +401,10 @@ where
                 hp,
                 final_outbounds,
                 &final_exit_tag,
-                None,
+                asset_dir,
                 uses_xtls_vision,
                 true,
+                &server_domains,
             );
             processes.push(ProcessSpec {
                 id: "primary-xray".to_string(),

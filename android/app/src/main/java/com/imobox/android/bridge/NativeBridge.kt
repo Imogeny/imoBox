@@ -32,7 +32,7 @@ object NativeBridge {
     external fun deleteProfileJson(stateJson: String, profileId: String): String
     external fun updateSettingsJson(stateJson: String, patchJson: String): String
     external fun updateLatenciesJson(stateJson: String, mapJson: String): String
-    external fun compileAndroidPlanJson(stateJson: String, profileId: String, basePort: Int): String
+    external fun compileAndroidPlanJson(stateJson: String, profileId: String, basePort: Int, assetDir: String): String
     external fun stripAnsi(raw: String): String
 }
 
@@ -108,7 +108,7 @@ data class SettingsDto(
     @SerialName("mixed_port") val mixedPort: Int = 20808,
     @SerialName("allow_lan") val allowLan: Boolean = false,
     @SerialName("routing_mode") val routingMode: String = "bypass-cn",
-    @SerialName("tun_mtu") val tunMtu: Int = 8500,
+    @SerialName("tun_mtu") val tunMtu: Int = 1500,
     @SerialName("dns_remote") val dnsRemote: String = "https://1.1.1.1/dns-query",
     @SerialName("dns_direct") val dnsDirect: String = "223.5.5.5",
     @SerialName("log_level") val logLevel: String = "warning",
@@ -192,5 +192,5 @@ data class AndroidPlanResponse(
     @SerialName("is_cross_core") val isCrossCore: Boolean = false,
     val hops: List<PlanHopDto> = emptyList(),
     val processes: List<PlanProcessDto> = emptyList(),
-    @SerialName("tun_mtu") val tunMtu: Int = 8500,
+    @SerialName("tun_mtu") val tunMtu: Int = 1500,
 )

@@ -166,6 +166,12 @@ fn inject_dialer_proxy(outbound_obj: &mut Map<String, Value>, dialer_proxy: &str
             .or_insert_with(|| Value::Object(Map::new()));
         if let Some(so_map) = sockopt.as_object_mut() {
             so_map.insert("dialerProxy".to_string(), json!(dialer_proxy));
+            so_map
+                .entry("tcpKeepAliveIdle".to_string())
+                .or_insert_with(|| json!(30));
+            so_map
+                .entry("tcpKeepAliveInterval".to_string())
+                .or_insert_with(|| json!(15));
         }
     }
 }
@@ -309,14 +315,13 @@ fn build_stream_settings(
         }
     }
 
+    let mut sockopt = Map::new();
+    sockopt.insert("tcpKeepAliveIdle".into(), json!(30));
+    sockopt.insert("tcpKeepAliveInterval".into(), json!(15));
     if let Some(dp) = dialer_proxy {
-        ss.insert(
-            "sockopt".into(),
-            json!({
-                "dialerProxy": dp
-            }),
-        );
+        sockopt.insert("dialerProxy".into(), json!(dp));
     }
+    ss.insert("sockopt".into(), Value::Object(sockopt));
 
     Value::Object(ss)
 }
@@ -363,6 +368,66 @@ pub fn build_bridge_segment_config(
     })
 }
 
+/// Google/Play domains (including `.cn` endpoints used on China-ROM Android) that must
+/// always stay on the proxy and remote DNS, taking precedence over `geosite:cn` / `domain:cn`.
+const GOOGLE_PROXY_DOMAINS: &[&str] = &[
+    "domain:googleapis.cn",
+    "domain:google.cn",
+    "domain:gstatic.cn",
+    "domain:gvt1.com",
+    "domain:xn--ngstr-lra8j.com",
+    "domain:googleapis.com",
+    "domain:gstatic.com",
+    "domain:google.com",
+];
+
+/// Expanded fallback CN domain list used when `geosite.dat` is unavailable.
+const CN_FALLBACK_DOMAINS: &[&str] = &[
+    "domain:cn",
+    "domain:baidu.com",
+    "domain:bdstatic.com",
+    "domain:qq.com",
+    "domain:weixin.qq.com",
+    "domain:wechat.com",
+    "domain:tencent.com",
+    "domain:gtimg.com",
+    "domain:qpic.cn",
+    "domain:taobao.com",
+    "domain:tmall.com",
+    "domain:alicdn.com",
+    "domain:alipay.com",
+    "domain:aliyun.com",
+    "domain:jd.com",
+    "domain:360buyimg.com",
+    "domain:bilibili.com",
+    "domain:bilivideo.com",
+    "domain:hdslb.com",
+    "domain:xiaomi.com",
+    "domain:mi.com",
+    "domain:miui.com",
+    "domain:xiaomixiaoai.com",
+    "domain:douyin.com",
+    "domain:bytedance.com",
+    "domain:byteimg.com",
+    "domain:toutiao.com",
+    "domain:weibo.com",
+    "domain:zhihu.com",
+    "domain:163.com",
+    "domain:126.net",
+    "domain:netease.com",
+    "domain:meituan.com",
+    "domain:pinduoduo.com",
+    "domain:kuaishou.com",
+    "domain:amap.com",
+    "domain:huawei.com",
+    "domain:oppo.com",
+    "domain:vivo.com",
+    "domain:iqiyi.com",
+    "domain:youku.com",
+    "domain:douban.com",
+    "domain:csdn.net",
+];
+
 /// Full user-facing Xray config (SOCKS on `socks_port`, HTTP on `http_port`).
 pub fn build_primary_config(
     settings: &AppSettings,
@@ -382,6 +447,7 @@ pub fn build_primary_config(
         xray_asset_dir,
         reject_quic_udp_443,
         false,
+        &[],
     )
 }
 
@@ -395,12 +461,20 @@ pub fn build_primary_config_ex(
     xray_asset_dir: Option<&Path>,
     reject_quic_udp_443: bool,
     enable_dns_hijack: bool,
+    server_domains: &[String],
 ) -> Value {
     let listen_addr = if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let default_tag = match settings.routing_mode {
         RoutingMode::Direct => "direct",
         _ => final_proxy_tag,
     };
+
+    let has_geoip = xray_asset_dir
+        .map(|d| d.join("geoip.dat").exists())
+        .unwrap_or(false);
+    let has_geosite = xray_asset_dir
+        .map(|d| d.join("geosite.dat").exists())
+        .unwrap_or(false);
 
     let mut all_outbounds = outbounds;
     all_outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
@@ -419,7 +493,24 @@ pub fn build_primary_config_ex(
             "port": "53",
             "outboundTag": "dns-out"
         }));
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": ["dns-direct"],
+            "outboundTag": "direct"
+        }));
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": ["dns-remote"],
+            "outboundTag": default_tag
+        }));
     }
+
+    // Drop invalid unspecified-network traffic (e.g., 0.0.0.1 probes) locally
+    rules.push(json!({
+        "type": "field",
+        "ip": ["0.0.0.0/8"],
+        "outboundTag": "block"
+    }));
 
     rules.push(json!({
         "type": "field",
@@ -428,8 +519,12 @@ pub fn build_primary_config_ex(
             "10.0.0.0/8",
             "172.16.0.0/12",
             "192.168.0.0/16",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
             "::1/128",
-            "fc00::/7"
+            "fc00::/7",
+            "fe80::/10"
         ],
         "outboundTag": "direct"
     }));
@@ -444,12 +539,12 @@ pub fn build_primary_config_ex(
     }
 
     if settings.routing_mode == RoutingMode::BypassCn {
-        let has_geoip = xray_asset_dir
-            .map(|d| d.join("geoip.dat").exists())
-            .unwrap_or(false);
-        let has_geosite = xray_asset_dir
-            .map(|d| d.join("geosite.dat").exists())
-            .unwrap_or(false);
+        // Keep Google/Play `.cn` endpoints on proxy before matching `geosite:cn` / `domain:cn`
+        rules.push(json!({
+            "type": "field",
+            "domain": GOOGLE_PROXY_DOMAINS,
+            "outboundTag": final_proxy_tag
+        }));
 
         if has_geosite {
             rules.push(json!({
@@ -460,7 +555,7 @@ pub fn build_primary_config_ex(
         } else {
             rules.push(json!({
                 "type": "field",
-                "domain": ["domain:cn", "domain:baidu.com", "domain:qq.com", "domain:taobao.com", "domain:jd.com", "domain:bilibili.com", "domain:aliyun.com"],
+                "domain": CN_FALLBACK_DOMAINS,
                 "outboundTag": "direct"
             }));
         }
@@ -483,7 +578,10 @@ pub fn build_primary_config_ex(
     );
 
     if enable_dns_hijack {
-        root.insert("dns".into(), build_xray_dns_config(settings));
+        root.insert(
+            "dns".into(),
+            build_xray_dns_config(settings, has_geosite, server_domains),
+        );
     }
 
     root.insert(
@@ -497,7 +595,8 @@ pub fn build_primary_config_ex(
                 "settings": { "udp": true },
                 "sniffing": {
                     "enabled": true,
-                    "destOverride": ["http", "tls", "quic"]
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true
                 }
             },
             {
@@ -507,7 +606,8 @@ pub fn build_primary_config_ex(
                 "protocol": "http",
                 "sniffing": {
                     "enabled": true,
-                    "destOverride": ["http", "tls", "quic"]
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true
                 }
             }
         ]),
@@ -524,7 +624,11 @@ pub fn build_primary_config_ex(
     Value::Object(root)
 }
 
-fn build_xray_dns_config(settings: &AppSettings) -> Value {
+fn build_xray_dns_config(
+    settings: &AppSettings,
+    has_geosite: bool,
+    server_domains: &[String],
+) -> Value {
     let remote = settings.dns_remote.trim();
     let remote_addr = if remote.is_empty() {
         "https://1.1.1.1/dns-query".to_string()
@@ -534,40 +638,105 @@ fn build_xray_dns_config(settings: &AppSettings) -> Value {
         remote.strip_prefix("udp://").unwrap_or(remote).to_string()
     };
 
+    let backup_remote_addr: Option<&'static str> = if remote_addr.eq_ignore_ascii_case("localhost") {
+        None
+    } else if remote_addr.contains("8.8.8.8") {
+        Some("https://1.1.1.1/dns-query")
+    } else {
+        Some("https://8.8.8.8/dns-query")
+    };
+
     let direct = settings.dns_direct.trim();
     let direct_addr = if direct.is_empty() || direct.eq_ignore_ascii_case("local") {
         "223.5.5.5".to_string()
     } else if let Some(rest) = direct.strip_prefix("https://") {
         format!("https+local://{rest}")
+    } else if let Some(rest) = direct.strip_prefix("tcp://") {
+        format!("tcp+local://{rest}")
     } else {
         direct.strip_prefix("udp://").unwrap_or(direct).to_string()
     };
 
     let mut servers: Vec<Value> = Vec::new();
     if settings.routing_mode == RoutingMode::Direct {
-        servers.push(json!(direct_addr));
+        servers.push(json!({
+            "address": direct_addr,
+            "tag": "dns-direct"
+        }));
     } else {
-        if settings.routing_mode == RoutingMode::BypassCn {
+        // Bootstrap proxy server domains directly so domain-based nodes never deadlock
+        if !server_domains.is_empty() {
+            let bootstrap_domains: Vec<String> = server_domains
+                .iter()
+                .map(|d| format!("full:{d}"))
+                .collect();
             servers.push(json!({
                 "address": direct_addr,
-                "domains": [
-                    "domain:cn",
-                    "domain:baidu.com",
-                    "domain:qq.com",
-                    "domain:taobao.com",
-                    "domain:jd.com",
-                    "domain:bilibili.com",
-                    "domain:aliyun.com"
-                ],
-                "skipFallback": true
+                "tag": "dns-direct",
+                "domains": bootstrap_domains,
+                "skipFallback": true,
+                "finalQuery": true
             }));
         }
-        servers.push(json!(remote_addr));
+
+        if settings.routing_mode == RoutingMode::BypassCn {
+            // Keep Google/Play `.cn` DNS resolution on remote proxy DNS before `geosite:cn` / `domain:cn`
+            if let Some(backup) = backup_remote_addr {
+                servers.push(json!({
+                    "address": remote_addr,
+                    "tag": "dns-remote",
+                    "domains": GOOGLE_PROXY_DOMAINS,
+                    "skipFallback": true
+                }));
+                servers.push(json!({
+                    "address": backup,
+                    "tag": "dns-remote",
+                    "domains": GOOGLE_PROXY_DOMAINS,
+                    "skipFallback": true,
+                    "finalQuery": true
+                }));
+            } else {
+                servers.push(json!({
+                    "address": remote_addr,
+                    "tag": "dns-remote",
+                    "domains": GOOGLE_PROXY_DOMAINS,
+                    "skipFallback": true,
+                    "finalQuery": true
+                }));
+            }
+
+            let direct_domains: Value = if has_geosite {
+                json!(["geosite:cn", "geosite:private"])
+            } else {
+                json!(CN_FALLBACK_DOMAINS)
+            };
+            servers.push(json!({
+                "address": direct_addr,
+                "tag": "dns-direct",
+                "domains": direct_domains,
+                "skipFallback": true,
+                "finalQuery": true
+            }));
+        }
+
+        servers.push(json!({
+            "address": remote_addr,
+            "tag": "dns-remote"
+        }));
+        if let Some(backup) = backup_remote_addr {
+            servers.push(json!({
+                "address": backup,
+                "tag": "dns-remote"
+            }));
+        }
     }
 
     json!({
         "servers": servers,
-        "queryStrategy": "UseIPv4"
+        "queryStrategy": "UseIPv4",
+        "disableFallbackIfMatch": true,
+        "serveStale": true,
+        "serveExpiredTTL": 86400
     })
 }
 
