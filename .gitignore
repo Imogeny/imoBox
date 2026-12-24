@@ -14,6 +14,8 @@ Cargo.lock
 /android/.kotlin/
 /android/build/
 /android/app/build/
+/android/build_tmp/
+/android/app/build_tmp/
 /android/local.properties
 /android/signing.properties
 /android/app/src/main/jniLibs/**/*.so
