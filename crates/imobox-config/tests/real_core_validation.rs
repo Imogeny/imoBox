@@ -1,7 +1,9 @@
 use std::fs;
 use std::process::Command;
 
-use imobox_config::{compile_android_plan, compile_android_plan_with_assets, compile_plan};
+use imobox_config::{
+    compile_android_plan, compile_android_plan_ex, compile_android_plan_with_assets, compile_plan,
+};
 use imobox_core::{
     AppState, CoreType, Group, NodeConfig, Profile, ProtocolConfig, TlsConfig, TransportConfig,
 };
@@ -168,6 +170,23 @@ fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
     assert!(xr_rules.iter().any(|r| {
         r["ip"] == serde_json::json!(["0.0.0.0/8"]) && r["outboundTag"] == "block"
     }));
+    // Verify Gemini & Antigravity AI Agent rules are active by default on both Xray & sing-box
+    assert!(xr_rules.iter().any(|r| {
+        r["domain"]
+            .as_array()
+            .map(|arr| arr.iter().any(|v| v == "domain:antigravity.google"))
+            .unwrap_or(false)
+            && r["outboundTag"] == "hop_0"
+    }));
+    let sb_cfg = &plan_and_sb.processes[0].config;
+    let sb_rules = sb_cfg["route"]["rules"].as_array().unwrap();
+    assert!(sb_rules.iter().any(|r| {
+        r["domain"]
+            .as_array()
+            .map(|arr| arr.iter().any(|v| v == "cloudcode-pa.googleapis.com"))
+            .unwrap_or(false)
+            && r["outbound"] == "hop_0"
+    }));
 
     // Test 7-8: Android plans WITH bundled geo assets + domain-based DoH in sing-box
     let android_assets_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -177,11 +196,30 @@ fn generated_configs_pass_real_singbox_and_xray_check_if_installed() {
     let mut domain_doh_state = state.clone();
     domain_doh_state.settings.dns_remote = "https://dns.google/dns-query".into();
     domain_doh_state.settings.dns_direct = "https://dns.alidns.com/dns-query".into();
-    let plan_and_sb_geo = compile_android_plan_with_assets(&domain_doh_state, sb_id, assets_opt, || {
-        port += 1;
-        Ok(port)
-    })
+    let plan_and_sb_geo = compile_android_plan_ex(
+        &domain_doh_state,
+        sb_id,
+        assets_opt,
+        Some("/data/user/0/com.imobox.android/cache/imobox_runtime/protect.sock"),
+        || {
+            port += 1;
+            Ok(port)
+        },
+    )
     .unwrap();
+    // Verify protect_path & connect_timeout & explicit port 53 hijack on Android sing-box
+    let sb_geo_cfg = &plan_and_sb_geo.processes[0].config;
+    assert_eq!(
+        sb_geo_cfg["outbounds"][0]["protect_path"],
+        "/data/user/0/com.imobox.android/cache/imobox_runtime/protect.sock"
+    );
+    assert_eq!(sb_geo_cfg["outbounds"][0]["connect_timeout"], "15s");
+    assert_eq!(sb_geo_cfg["dns"]["strategy"], "prefer_ipv4");
+    assert!(sb_geo_cfg["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["port"] == 53 && r["action"] == "hijack-dns"));
     let plan_and_xr_geo = compile_android_plan_with_assets(&state, xr_id, assets_opt, || {
         port += 1;
         Ok(port)

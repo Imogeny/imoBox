@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
-use imobox_config::compile_android_plan_with_assets;
+use imobox_config::compile_android_plan_ex;
 use imobox_core::{
     AppState, ChainConfig, CoreType, Group, NodeConfig, Profile, ProfileKind, ProtocolConfig,
     RoutingMode, SubscriptionUserInfo, TlsConfig, TransportConfig,
@@ -143,6 +143,8 @@ struct SettingsPatchDto {
     dns_direct: Option<String>,
     #[serde(default)]
     log_level: Option<String>,
+    #[serde(default)]
+    ai_agent_optimize: Option<bool>,
     #[serde(default)]
     active_group_id: Option<String>,
     #[serde(default)]
@@ -936,6 +938,9 @@ pub fn update_settings_json(state_json: &str, patch_json: &str) -> String {
             state.settings.log_level = v.trim().to_string();
         }
     }
+    if let Some(v) = patch.ai_agent_optimize {
+        state.settings.ai_agent_optimize = v;
+    }
     if let Some(gid_str) = patch.active_group_id {
         if let Ok(gid) = Uuid::parse_str(&gid_str) {
             if state.get_group(gid).is_some() {
@@ -980,6 +985,7 @@ pub fn compile_android_plan_json(
     profile_id: &str,
     base_port: u16,
     asset_dir: &str,
+    protect_path: &str,
 ) -> String {
     let state = match parse_state(state_json) {
         Ok(s) => s,
@@ -990,8 +996,9 @@ pub fn compile_android_plan_json(
     };
 
     let asset_path = (!asset_dir.trim().is_empty()).then(|| std::path::Path::new(asset_dir.trim()));
+    let protect_opt = (!protect_path.trim().is_empty()).then_some(protect_path.trim());
     let mut next_port = base_port.max(20000);
-    let plan = match compile_android_plan_with_assets(&state, pid, asset_path, || {
+    let plan = match compile_android_plan_ex(&state, pid, asset_path, protect_opt, || {
         let p = next_port;
         next_port = next_port.saturating_add(1);
         Ok(p)
@@ -1073,7 +1080,8 @@ mod tests {
         let view1: Value = serde_json::from_str(&view_state_json(st1)).unwrap();
         let pid = view1["profiles"][0]["id"].as_str().unwrap();
 
-        let plan: Value = serde_json::from_str(&compile_android_plan_json(st1, pid, 20900, "")).unwrap();
+        let plan: Value =
+            serde_json::from_str(&compile_android_plan_json(st1, pid, 20900, "", "")).unwrap();
         assert_eq!(plan["ok"], true);
         assert_eq!(plan["processes"].as_array().unwrap().len(), 1);
     }

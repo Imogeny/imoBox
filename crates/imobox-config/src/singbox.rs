@@ -4,6 +4,7 @@ use imobox_core::{
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
+use crate::ai_rules::AiAgentRuleSet;
 use crate::ConfigError;
 
 /// Builds a sing-box 1.11+ outbound JSON object from a unified `NodeConfig`.
@@ -33,6 +34,10 @@ pub fn build_outbound(
     obj.insert("tag".into(), json!(tag));
     obj.insert("server".into(), json!(node.server));
     obj.insert("server_port".into(), json!(node.server_port));
+    // Relax default 5s connect timeout for mobile/high-latency links & keep long-lived AI streams alive
+    obj.insert("connect_timeout".into(), json!("15s"));
+    obj.insert("tcp_keep_alive".into(), json!("30s"));
+    obj.insert("tcp_keep_alive_interval".into(), json!("15s"));
 
     if let Some(d) = detour {
         obj.insert("detour".into(), json!(d));
@@ -325,8 +330,25 @@ pub fn build_bridge_segment_config(
     final_tag: &str,
     log_level: &str,
 ) -> Value {
+    build_bridge_segment_config_ex(listen_port, outbounds, final_tag, log_level, None)
+}
+
+pub fn build_bridge_segment_config_ex(
+    listen_port: u16,
+    mut outbounds: Vec<Value>,
+    final_tag: &str,
+    log_level: &str,
+    protect_path: Option<&str>,
+) -> Value {
+    let mut direct = json!({ "type": "direct", "tag": "direct", "connect_timeout": "15s" });
+    if let Some(pp) = protect_path.filter(|s| !s.is_empty()) {
+        apply_protect_path_to_outbounds(&mut outbounds, pp);
+        if let Some(obj) = direct.as_object_mut() {
+            obj.insert("protect_path".into(), json!(pp));
+        }
+    }
     let mut all_outbounds = outbounds;
-    all_outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+    all_outbounds.push(direct);
 
     json!({
         "log": {
@@ -346,6 +368,25 @@ pub fn build_bridge_segment_config(
             "final": final_tag
         }
     })
+}
+
+fn apply_protect_path_to_outbounds(outbounds: &mut [Value], protect_path: &str) {
+    for ob in outbounds.iter_mut() {
+        let Some(obj) = ob.as_object_mut() else {
+            continue;
+        };
+        // Skip detoured hops (they dial through another outbound) and local loopback bridges
+        let has_detour = obj
+            .get("detour")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let is_loopback_bridge = obj.get("server").and_then(|v| v.as_str()) == Some("127.0.0.1");
+        let ob_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !has_detour && !is_loopback_bridge && ob_type != "block" && ob_type != "dns" {
+            obj.insert("protect_path".into(), json!(protect_path));
+        }
+    }
 }
 
 const GOOGLE_PROXY_SUFFIXES: &[&str] = &[
@@ -425,19 +466,21 @@ pub fn build_primary_config(
         rule_set_dir,
         reject_quic_udp_443,
         true,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_primary_config_ex(
     settings: &AppSettings,
-    outbounds: Vec<Value>,
+    mut outbounds: Vec<Value>,
     final_proxy_tag: &str,
     enable_tun: bool,
     bypass_process_names: &[String],
     rule_set_dir: Option<&Path>,
     reject_quic_udp_443: bool,
     auto_detect_interface: bool,
+    protect_path: Option<&str>,
 ) -> Value {
     let listen_addr = if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let mut inbounds = vec![json!({
@@ -466,10 +509,24 @@ pub fn build_primary_config_ex(
         inbounds.push(Value::Object(tun));
     }
 
+    let protect = protect_path.filter(|s| !s.is_empty());
+    let mut direct_ob = json!({
+        "type": "direct",
+        "tag": "direct",
+        "connect_timeout": "15s"
+    });
+    if let Some(pp) = protect {
+        apply_protect_path_to_outbounds(&mut outbounds, pp);
+        if let Some(obj) = direct_ob.as_object_mut() {
+            obj.insert("protect_path".into(), json!(pp));
+        }
+    }
+
     let mut all_outbounds = outbounds;
-    all_outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+    all_outbounds.push(direct_ob);
 
     let mut route_rules: Vec<Value> = vec![
+        json!({ "port": 53, "action": "hijack-dns" }),
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({ "ip_cidr": ["0.0.0.0/8"], "action": "reject" }),
@@ -484,6 +541,10 @@ pub fn build_primary_config_ex(
         }));
     }
 
+    let ai_rules = settings
+        .ai_agent_optimize
+        .then(|| AiAgentRuleSet::load(rule_set_dir));
+
     // Reject QUIC (UDP/443) locally in 0ms when forwarding through XTLS Vision,
     // preventing wasted upstream TCP handshakes & "XTLS rejected UDP/443 traffic" spam.
     if reject_quic_udp_443 {
@@ -492,6 +553,23 @@ pub fn build_primary_config_ex(
             "port": 443,
             "action": "reject"
         }));
+    } else if let Some(ref ai) = ai_rules {
+        // Force Gemini & Antigravity gRPC/SSE/H2 streaming onto reliable TCP/TLS instead of
+        // UDP/QUIC over proxy tunnels, preventing stalled AI Agent tool calls & stream drops.
+        if ai.reject_quic_udp_443 && settings.routing_mode != RoutingMode::Direct {
+            let mut quic_rule = Map::new();
+            quic_rule.insert("network".into(), json!("udp"));
+            quic_rule.insert("port".into(), json!(443));
+            if !ai.domains.is_empty() {
+                quic_rule.insert("domain".into(), json!(ai.domains));
+            }
+            let suffixes = ai.to_singbox_suffixes();
+            if !suffixes.is_empty() {
+                quic_rule.insert("domain_suffix".into(), json!(suffixes));
+            }
+            quic_rule.insert("action".into(), json!("reject"));
+            route_rules.push(Value::Object(quic_rule));
+        }
     }
 
     let mut rule_sets: Vec<Value> = Vec::new();
@@ -500,6 +578,20 @@ pub fn build_primary_config_ex(
         RoutingMode::Direct => "direct",
         RoutingMode::Global => final_proxy_tag,
         RoutingMode::BypassCn => {
+            // Pin Gemini & Antigravity endpoints to proxy before any CN rules
+            if let Some(ref ai) = ai_rules {
+                let mut ai_route = Map::new();
+                if !ai.domains.is_empty() {
+                    ai_route.insert("domain".into(), json!(ai.domains));
+                }
+                let suffixes = ai.to_singbox_suffixes();
+                if !suffixes.is_empty() {
+                    ai_route.insert("domain_suffix".into(), json!(suffixes));
+                }
+                ai_route.insert("outbound".into(), json!(final_proxy_tag));
+                route_rules.push(Value::Object(ai_route));
+            }
+
             // Keep Google/Play `.cn` endpoints on proxy before matching `geosite-cn` / `.cn`
             route_rules.push(json!({
                 "domain_suffix": GOOGLE_PROXY_SUFFIXES,
@@ -561,7 +653,13 @@ pub fn build_primary_config_ex(
     }
     route.insert("final".into(), json!(final_tag));
 
-    let dns = build_dns_config(settings, final_proxy_tag, has_geosite_cn);
+    let dns = build_dns_config(
+        settings,
+        final_proxy_tag,
+        has_geosite_cn,
+        ai_rules.as_ref(),
+        protect,
+    );
 
     json!({
         "log": {
@@ -603,12 +701,14 @@ fn build_dns_server(
     addr: &str,
     detour: Option<&str>,
     domain_resolver: Option<&str>,
+    protect_path: Option<&str>,
 ) -> Value {
     let trimmed = addr.trim();
     let mut obj = Map::new();
     obj.insert("tag".into(), json!(tag));
 
     let mut host_is_domain = false;
+    let mut is_local = false;
     if let Some(rest) = trimmed.strip_prefix("https://") {
         let (host_port, path) = match rest.split_once('/') {
             Some((hp, p)) => (hp, format!("/{p}")),
@@ -633,6 +733,7 @@ fn build_dns_server(
             obj.insert("server_port".into(), json!(port));
         }
     } else if trimmed.eq_ignore_ascii_case("local") {
+        is_local = true;
         obj.insert("type".into(), json!("local"));
     } else {
         let raw = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
@@ -653,6 +754,10 @@ fn build_dns_server(
 
     if let Some(d) = detour {
         obj.insert("detour".into(), json!(d));
+    } else if !is_local {
+        if let Some(pp) = protect_path {
+            obj.insert("protect_path".into(), json!(pp));
+        }
     }
     Value::Object(obj)
 }
@@ -675,7 +780,13 @@ fn split_dns_host_port(input: &str, default_port: u16) -> (String, u16) {
     (input.to_string(), default_port)
 }
 
-fn build_dns_config(settings: &AppSettings, proxy_tag: &str, has_geosite_cn: bool) -> Value {
+fn build_dns_config(
+    settings: &AppSettings,
+    proxy_tag: &str,
+    has_geosite_cn: bool,
+    ai_rules: Option<&AiAgentRuleSet>,
+    protect_path: Option<&str>,
+) -> Value {
     let direct_needs_bootstrap = dns_addr_needs_domain_resolver(&settings.dns_direct);
     let remote_resolver = if direct_needs_bootstrap {
         "dns-bootstrap"
@@ -689,24 +800,46 @@ fn build_dns_config(settings: &AppSettings, proxy_tag: &str, has_geosite_cn: boo
             &settings.dns_remote,
             Some(proxy_tag),
             Some(remote_resolver),
+            None,
         ),
         build_dns_server(
             "dns-direct",
             &settings.dns_direct,
             None,
             direct_needs_bootstrap.then_some("dns-bootstrap"),
+            protect_path,
         ),
     ];
     if direct_needs_bootstrap {
-        servers.push(json!({
+        let mut boot = json!({
             "tag": "dns-bootstrap",
             "type": "udp",
             "server": "223.5.5.5"
-        }));
+        });
+        if let Some(pp) = protect_path {
+            if let Some(obj) = boot.as_object_mut() {
+                obj.insert("protect_path".into(), json!(pp));
+            }
+        }
+        servers.push(boot);
     }
 
     let mut rules: Vec<Value> = Vec::new();
     if settings.routing_mode == RoutingMode::BypassCn {
+        // Pin Gemini & Antigravity DNS resolution to remote proxy DNS before CN rules
+        if let Some(ai) = ai_rules {
+            let mut ai_dns = Map::new();
+            if !ai.domains.is_empty() {
+                ai_dns.insert("domain".into(), json!(ai.domains));
+            }
+            let suffixes = ai.to_singbox_suffixes();
+            if !suffixes.is_empty() {
+                ai_dns.insert("domain_suffix".into(), json!(suffixes));
+            }
+            ai_dns.insert("server".into(), json!("dns-remote"));
+            rules.push(Value::Object(ai_dns));
+        }
+
         // Keep Google/Play `.cn` DNS resolution on remote proxy DNS before `geosite-cn` / `.cn`
         rules.push(json!({
             "domain_suffix": GOOGLE_PROXY_SUFFIXES,

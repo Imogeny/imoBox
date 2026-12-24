@@ -28,17 +28,14 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -113,6 +110,7 @@ fun NodesScreen(
                     OutlinedButton(
                         onClick = { showGroupDropdown = true },
                         modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text(
@@ -160,6 +158,7 @@ fun NodesScreen(
                 Box {
                     OutlinedButton(
                         onClick = { showAddMenu = true },
+                        shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -269,6 +268,7 @@ fun NodesScreen(
                 placeholder = { Text("过滤节点名称 / 协议 / 地址...") },
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 singleLine = true,
+                shape = RoundedCornerShape(24.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -300,7 +300,7 @@ fun NodesScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 92.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(activeProfiles, key = { it.id }) { profile ->
@@ -331,8 +331,9 @@ fun NodesScreen(
             }
         }
 
-        // Bottom-right Connect / Disconnect FAB
-        ExtendedFloatingActionButton(
+        // NekoBox-style compact centered circular Fish button with gradient transition animation
+        FishConnectButton(
+            state = vpnStatus.state,
             onClick = {
                 if (isRunningOrStarting) {
                     vm.stopVpn()
@@ -340,27 +341,9 @@ fun NodesScreen(
                     onRequestConnect(viewState.selectedProfileId)
                 }
             },
-            containerColor = if (isRunningOrStarting) ImoColors.Red else MaterialTheme.colorScheme.primary,
-            contentColor = androidx.compose.ui.graphics.Color.White,
-            icon = {
-                Icon(
-                    imageVector = if (isRunningOrStarting) Icons.Default.Stop else Icons.Default.PlayArrow,
-                    contentDescription = null,
-                )
-            },
-            text = {
-                Text(
-                    text = when (vpnStatus.state) {
-                        VpnRunState.RUNNING -> "断开 VPN"
-                        VpnRunState.STARTING -> "停止连接"
-                        else -> "连接 VPN"
-                    },
-                    fontWeight = FontWeight.SemiBold,
-                )
-            },
             modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp),
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 18.dp),
         )
     }
 
@@ -436,7 +419,7 @@ private fun ProfileCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onSelect),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         border = border,
         colors = CardDefaults.cardColors(
             containerColor = if (isSelected) {

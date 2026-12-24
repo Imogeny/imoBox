@@ -1,3 +1,4 @@
+pub mod ai_rules;
 pub mod singbox;
 pub mod xray;
 
@@ -286,6 +287,21 @@ pub fn compile_android_plan_with_assets<F>(
     state: &AppState,
     profile_id: Uuid,
     asset_dir: Option<&Path>,
+    alloc_port: F,
+) -> Result<ExecutionPlan, ConfigError>
+where
+    F: FnMut() -> Result<u16, ConfigError>,
+{
+    compile_android_plan_ex(state, profile_id, asset_dir, None, alloc_port)
+}
+
+/// Full Android plan compiler supporting both bundled geo `asset_dir` and a Unix domain
+/// socket `protect_path` for per-socket `VpnService.protect(fd)` in `sing-box`.
+pub fn compile_android_plan_ex<F>(
+    state: &AppState,
+    profile_id: Uuid,
+    asset_dir: Option<&Path>,
+    protect_path: Option<&str>,
     mut alloc_port: F,
 ) -> Result<ExecutionPlan, ConfigError>
 where
@@ -344,11 +360,12 @@ where
         let listen_port = alloc_port()?;
         let (outbounds, exit_tag) = build_segment_outbounds(seg, prev_bridge_port)?;
         let config = match seg.core {
-            CoreType::SingBox => singbox::build_bridge_segment_config(
+            CoreType::SingBox => singbox::build_bridge_segment_config_ex(
                 listen_port,
                 outbounds,
                 &exit_tag,
                 &state.settings.log_level,
+                protect_path,
             ),
             CoreType::Xray => xray::build_bridge_segment_config(
                 listen_port,
@@ -382,6 +399,7 @@ where
                 asset_dir,
                 uses_xtls_vision,
                 false,
+                protect_path,
             );
             processes.push(ProcessSpec {
                 id: "primary-sing-box".to_string(),

@@ -98,6 +98,31 @@ fun SettingsScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // AI Agent Proxy Optimization Section
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("AI Agent 代理优化", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Gemini & Antigravity 专项规则", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "强制 Gemini / AI Studio / Antigravity（含 Google Code Assist 后端）域名走代理与远程 DNS，拦截其 QUIC 以稳定 gRPC/SSE 长连接",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = s.aiAgentOptimize,
+                        onCheckedChange = { vm.updateSettings(SettingsPatchDto(aiAgentOptimize = it)) },
+                    )
+                }
+            }
+        }
+
         // DNS Section
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

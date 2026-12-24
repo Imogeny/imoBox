@@ -5,6 +5,7 @@ use imobox_core::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::ai_rules::AiAgentRuleSet;
 use crate::ConfigError;
 
 /// Builds an Xray-core outbound JSON object from a unified `NodeConfig`.
@@ -529,6 +530,10 @@ pub fn build_primary_config_ex(
         "outboundTag": "direct"
     }));
 
+    let ai_rules = settings
+        .ai_agent_optimize
+        .then(|| AiAgentRuleSet::load(xray_asset_dir));
+
     if reject_quic_udp_443 {
         rules.push(json!({
             "type": "field",
@@ -536,9 +541,34 @@ pub fn build_primary_config_ex(
             "port": "443",
             "outboundTag": "block"
         }));
+    } else if let Some(ref ai) = ai_rules {
+        if ai.reject_quic_udp_443 && settings.routing_mode != RoutingMode::Direct {
+            let ai_domains = ai.to_xray_domains();
+            if !ai_domains.is_empty() {
+                rules.push(json!({
+                    "type": "field",
+                    "network": "udp",
+                    "port": "443",
+                    "domain": ai_domains,
+                    "outboundTag": "block"
+                }));
+            }
+        }
     }
 
     if settings.routing_mode == RoutingMode::BypassCn {
+        // Pin Gemini & Antigravity endpoints to proxy before matching `geosite:cn` / `domain:cn`
+        if let Some(ref ai) = ai_rules {
+            let ai_domains = ai.to_xray_domains();
+            if !ai_domains.is_empty() {
+                rules.push(json!({
+                    "type": "field",
+                    "domain": ai_domains,
+                    "outboundTag": final_proxy_tag
+                }));
+            }
+        }
+
         // Keep Google/Play `.cn` endpoints on proxy before matching `geosite:cn` / `domain:cn`
         rules.push(json!({
             "type": "field",
@@ -580,7 +610,7 @@ pub fn build_primary_config_ex(
     if enable_dns_hijack {
         root.insert(
             "dns".into(),
-            build_xray_dns_config(settings, has_geosite, server_domains),
+            build_xray_dns_config(settings, has_geosite, server_domains, ai_rules.as_ref()),
         );
     }
 
@@ -628,6 +658,7 @@ fn build_xray_dns_config(
     settings: &AppSettings,
     has_geosite: bool,
     server_domains: &[String],
+    ai_rules: Option<&AiAgentRuleSet>,
 ) -> Value {
     let remote = settings.dns_remote.trim();
     let remote_addr = if remote.is_empty() {
@@ -680,18 +711,32 @@ fn build_xray_dns_config(
         }
 
         if settings.routing_mode == RoutingMode::BypassCn {
-            // Keep Google/Play `.cn` DNS resolution on remote proxy DNS before `geosite:cn` / `domain:cn`
+            // Combine AI Agent (Gemini & Antigravity) + Google/Play proxy DNS overrides
+            let mut remote_pinned_domains: Vec<String> = GOOGLE_PROXY_DOMAINS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            if let Some(ai) = ai_rules {
+                for d in ai.to_xray_domains() {
+                    if !remote_pinned_domains.contains(&d) {
+                        remote_pinned_domains.push(d);
+                    }
+                }
+            }
+
+            // Keep Gemini/Antigravity & Google/Play `.cn` DNS resolution on remote proxy DNS
+            // before `geosite:cn` / `domain:cn`
             if let Some(backup) = backup_remote_addr {
                 servers.push(json!({
                     "address": remote_addr,
                     "tag": "dns-remote",
-                    "domains": GOOGLE_PROXY_DOMAINS,
+                    "domains": remote_pinned_domains,
                     "skipFallback": true
                 }));
                 servers.push(json!({
                     "address": backup,
                     "tag": "dns-remote",
-                    "domains": GOOGLE_PROXY_DOMAINS,
+                    "domains": remote_pinned_domains,
                     "skipFallback": true,
                     "finalQuery": true
                 }));
@@ -699,7 +744,7 @@ fn build_xray_dns_config(
                 servers.push(json!({
                     "address": remote_addr,
                     "tag": "dns-remote",
-                    "domains": GOOGLE_PROXY_DOMAINS,
+                    "domains": remote_pinned_domains,
                     "skipFallback": true,
                     "finalQuery": true
                 }));

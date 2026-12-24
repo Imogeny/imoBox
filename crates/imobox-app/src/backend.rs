@@ -23,6 +23,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub enum BackendCmd {
     StartProfile(Uuid),
+    #[allow(dead_code)]
     StopEngine,
     ReloadCore,
     ToggleSystemProxy,
@@ -267,18 +268,26 @@ pub fn spawn_backend() -> BackendHandle {
     let mut initial_state = store.load();
     let logs = LogBuffer::new();
 
-    // Recover from a dirty previous exit where system proxy was left enabled
+    // Ensure fresh startup always matches actual stopped core state (no stale ON switches)
+    let mut state_dirty = false;
     if initial_state.settings.dirty_system_proxy {
         warn!("detected unclean previous shutdown with system proxy active; cleaning up");
         let _ = disable_system_proxy();
         initial_state.settings.dirty_system_proxy = false;
-        initial_state.settings.system_proxy_enabled = false;
-        let _ = store.save(&initial_state);
+        state_dirty = true;
         logs.push(
             "system",
             LogLevel::Warn,
             "检测到上次异常退出，已自动清理残留的系统代理设置",
         );
+    }
+    if initial_state.settings.system_proxy_enabled || initial_state.settings.tun_enabled {
+        initial_state.settings.system_proxy_enabled = false;
+        initial_state.settings.tun_enabled = false;
+        state_dirty = true;
+    }
+    if state_dirty {
+        let _ = store.save(&initial_state);
     }
 
     // Ensure default local bin/ cores are preferred (never borrow v2rayN cores)
@@ -579,8 +588,17 @@ async fn backend_loop(
         tokio::select! {
             _ = health_tick.tick() => {
                 if let Some(err_msg) = engine.poll_health() {
+                    if matches!(engine.status(), EngineStatus::Stopped) {
+                        let mut g = shared.state.lock().unwrap();
+                        if g.settings.system_proxy_enabled || g.settings.dirty_system_proxy {
+                            let _ = disable_system_proxy();
+                            g.settings.dirty_system_proxy = false;
+                        }
+                        g.settings.system_proxy_enabled = false;
+                        g.settings.tun_enabled = false;
+                    }
                     shared.set_toast(err_msg, true, false);
-                    sync_all(&shared, &engine, &tray_tx, &store, false);
+                    sync_all(&shared, &engine, &tray_tx, &store, true);
                 }
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -594,17 +612,26 @@ async fn backend_loop(
                         shared.set_window_visible(!currently);
                     }
                     BackendCmd::StartProfile(profile_id) => {
-                        let mut state_copy = shared.state.lock().unwrap().clone();
-                        if state_copy.settings.tun_enabled && !shared.is_admin {
-                            shared.set_toast(
-                                "TUN 模式需要管理员权限（可点击右侧以管理员重启）",
-                                true,
-                                true,
-                            );
-                            state_copy.settings.tun_enabled = false;
-                        }
-                        state_copy.selected_profile_id = Some(profile_id);
-                        *shared.state.lock().unwrap() = state_copy.clone();
+                        let (mut state_copy, auto_enabled_proxy) = {
+                            let mut g = shared.state.lock().unwrap();
+                            if g.settings.tun_enabled && !shared.is_admin {
+                                shared.set_toast(
+                                    "TUN 模式需要管理员权限（可点击右侧以管理员重启）",
+                                    true,
+                                    true,
+                                );
+                                g.settings.tun_enabled = false;
+                            }
+                            g.selected_profile_id = Some(profile_id);
+                            // Unified lifecycle: switching/activating a node when both switches
+                            // are OFF automatically engages System Proxy so the node takes effect.
+                            let auto_sp =
+                                !g.settings.system_proxy_enabled && !g.settings.tun_enabled;
+                            if auto_sp {
+                                g.settings.system_proxy_enabled = true;
+                            }
+                            (g.clone(), auto_sp)
+                        };
 
                         match engine.start(&state_copy, profile_id).await {
                             Ok(snap) => {
@@ -614,25 +641,45 @@ async fn backend_loop(
                                         snap.http_port,
                                         &state_copy.settings.proxy_bypass,
                                     ) {
-                                        shared.set_toast(format!("设置系统代理失败: {e}"), true, false);
+                                        shared.set_toast(
+                                            format!("设置系统代理失败: {e}"),
+                                            true,
+                                            false,
+                                        );
+                                        if auto_enabled_proxy {
+                                            shared.state.lock().unwrap().settings.system_proxy_enabled = false;
+                                            engine.stop().await;
+                                        }
                                     } else {
-                                        let mut g = shared.state.lock().unwrap();
-                                        g.settings.dirty_system_proxy = true;
+                                        shared.state.lock().unwrap().settings.dirty_system_proxy = true;
+                                        shared.set_toast(
+                                            format!(
+                                                "已连接 [{}] {} (HTTP:{})",
+                                                snap.primary_core.display_name(),
+                                                snap.profile_name,
+                                                snap.http_port
+                                            ),
+                                            false,
+                                            false,
+                                        );
                                     }
+                                } else {
+                                    shared.set_toast(
+                                        format!(
+                                            "已切换 TUN 节点 [{}] {}",
+                                            snap.primary_core.display_name(),
+                                            snap.profile_name
+                                        ),
+                                        false,
+                                        false,
+                                    );
                                 }
-                                shared.set_toast(
-                                    format!(
-                                        "已启动 [{}] {} (SOCKS:{} / HTTP:{})",
-                                        snap.primary_core.display_name(),
-                                        snap.profile_name,
-                                        snap.socks_port,
-                                        snap.http_port
-                                    ),
-                                    false,
-                                    false,
-                                );
                             }
                             Err(e) => {
+                                if auto_enabled_proxy {
+                                    state_copy.settings.system_proxy_enabled = false;
+                                    shared.state.lock().unwrap().settings.system_proxy_enabled = false;
+                                }
                                 shared.set_toast(format!("启动失败: {e}"), true, false);
                             }
                         }
@@ -645,13 +692,23 @@ async fn backend_loop(
                             let _ = disable_system_proxy();
                             g.settings.dirty_system_proxy = false;
                         }
+                        g.settings.system_proxy_enabled = false;
+                        g.settings.tun_enabled = false;
                         drop(g);
-                        shared.set_toast("已停止内核", false, false);
+                        shared.set_toast("已关闭代理并停止内核", false, false);
                         sync_all(&shared, &engine, &tray_tx, &store, true);
                     }
                     BackendCmd::ReloadCore => {
-                        let sel = shared.state.lock().unwrap().selected_profile_id;
-                        if let Some(pid) = sel {
+                        let (is_active, sel) = {
+                            let g = shared.state.lock().unwrap();
+                            (
+                                g.settings.system_proxy_enabled || g.settings.tun_enabled,
+                                g.selected_profile_id,
+                            )
+                        };
+                        if !is_active {
+                            shared.set_toast("当前未开启系统代理或 TUN", false, false);
+                        } else if let Some(pid) = sel {
                             let _ = cmd_tx.send(BackendCmd::StartProfile(pid));
                         } else {
                             shared.set_toast("请先选择一个节点", true, false);
@@ -662,14 +719,15 @@ async fn backend_loop(
                         let _ = cmd_tx.send(BackendCmd::SetSystemProxy(next));
                     }
                     BackendCmd::SetSystemProxy(enable) => {
-                        let (bypass, selected_id) = {
+                        let (bypass, tun_on, selected_id) = {
                             let mut g = shared.state.lock().unwrap();
                             g.settings.system_proxy_enabled = enable;
-                            (g.settings.proxy_bypass.clone(), g.selected_profile_id)
+                            let pid = resolve_or_pick_profile(&mut g);
+                            (g.settings.proxy_bypass.clone(), g.settings.tun_enabled, pid)
                         };
 
                         if enable {
-                            // Auto-start engine if stopped and a profile is selected
+                            // Auto-start engine if stopped
                             let http_port = match engine.status() {
                                 EngineStatus::Running(s) => Some(s.http_port),
                                 EngineStatus::Stopped => {
@@ -684,7 +742,7 @@ async fn backend_loop(
                                             }
                                         }
                                     } else {
-                                        shared.set_toast("请先选择一个节点再开启系统代理", true, false);
+                                        shared.set_toast("请先导入或创建一个节点再开启系统代理", true, false);
                                         shared.state.lock().unwrap().settings.system_proxy_enabled = false;
                                         None
                                     }
@@ -699,6 +757,9 @@ async fn backend_loop(
                                     }
                                     Err(e) => {
                                         shared.state.lock().unwrap().settings.system_proxy_enabled = false;
+                                        if !tun_on {
+                                            engine.stop().await;
+                                        }
                                         shared.set_toast(format!("写入系统代理失败: {e}"), true, false);
                                     }
                                 }
@@ -706,8 +767,15 @@ async fn backend_loop(
                         } else {
                             let _ = disable_system_proxy();
                             shared.state.lock().unwrap().settings.dirty_system_proxy = false;
-                            shared.logs.push("proxy", LogLevel::Info, "已关闭系统代理");
-                            shared.set_toast("系统代理已关闭", false, false);
+                            if !tun_on {
+                                // Unified lifecycle: both System Proxy & TUN are OFF -> unload core
+                                engine.stop().await;
+                                shared.logs.push("proxy", LogLevel::Info, "已关闭系统代理并停止内核");
+                                shared.set_toast("系统代理已关闭，内核已停止", false, false);
+                            } else {
+                                shared.logs.push("proxy", LogLevel::Info, "已关闭系统代理（TUN 继续运行）");
+                                shared.set_toast("系统代理已关闭（TUN 模式仍在运行）", false, false);
+                            }
                         }
                         sync_all(&shared, &engine, &tray_tx, &store, true);
                     }
@@ -727,19 +795,60 @@ async fn backend_loop(
                                 true,
                                 true,
                             );
-                            // Pop up main window if user pressed hotkey blindly while non-admin so they see the CTA
                             shared.set_window_visible(true);
                             sync_all(&shared, &engine, &tray_tx, &store, false);
                             continue;
                         }
 
-                        let selected_id = {
+                        let (sp_on, selected_id) = {
                             let mut g = shared.state.lock().unwrap();
                             g.settings.tun_enabled = enable;
-                            g.selected_profile_id
+                            let pid = resolve_or_pick_profile(&mut g);
+                            (g.settings.system_proxy_enabled, pid)
                         };
 
-                        if let Some(pid) = selected_id {
+                        if !enable {
+                            if !sp_on {
+                                // Unified lifecycle: both TUN & System Proxy are OFF -> unload core
+                                engine.stop().await;
+                                shared.logs.push("tun", LogLevel::Info, "TUN 模式已关闭并停止内核");
+                                shared.set_toast("TUN 模式已关闭，内核已停止", false, false);
+                            } else if let Some(pid) = selected_id {
+                                // Keep System Proxy alive: restart core without TUN & re-sync HTTP port
+                                let st = shared.state.lock().unwrap().clone();
+                                match engine.start(&st, pid).await {
+                                    Ok(snap) => {
+                                        if let Err(e) = enable_system_proxy(
+                                            "127.0.0.1",
+                                            snap.http_port,
+                                            &st.settings.proxy_bypass,
+                                        ) {
+                                            shared.logs.push(
+                                                "proxy",
+                                                LogLevel::Warn,
+                                                format!("同步系统代理端口失败: {e}"),
+                                            );
+                                        } else {
+                                            shared.state.lock().unwrap().settings.dirty_system_proxy = true;
+                                        }
+                                        shared.set_toast(
+                                            format!("TUN 已关闭，系统代理保持运行 ({})", snap.profile_name),
+                                            false,
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        shared.state.lock().unwrap().settings.system_proxy_enabled = false;
+                                        let _ = disable_system_proxy();
+                                        shared.state.lock().unwrap().settings.dirty_system_proxy = false;
+                                        shared.set_toast(format!("关闭 TUN 重载失败: {e}"), true, false);
+                                    }
+                                }
+                            } else {
+                                engine.stop().await;
+                                shared.set_toast("TUN 模式已关闭", false, false);
+                            }
+                        } else if let Some(pid) = selected_id {
                             let st = shared.state.lock().unwrap().clone();
                             match engine.start(&st, pid).await {
                                 Ok(snap) => {
@@ -758,24 +867,23 @@ async fn backend_loop(
                                             shared.state.lock().unwrap().settings.dirty_system_proxy = true;
                                         }
                                     }
-                                    let msg = if enable {
-                                        format!("TUN 模式已开启 ({})", snap.profile_name)
-                                    } else {
-                                        format!("TUN 模式已关闭 ({})", snap.profile_name)
-                                    };
-                                    shared.set_toast(msg, false, false);
+                                    shared.set_toast(
+                                        format!("TUN 模式已开启 ({})", snap.profile_name),
+                                        false,
+                                        false,
+                                    );
                                 }
                                 Err(e) => {
-                                    shared.state.lock().unwrap().settings.tun_enabled = !enable;
-                                    shared.set_toast(format!("切换 TUN 失败: {e}"), true, false);
+                                    shared.state.lock().unwrap().settings.tun_enabled = false;
+                                    if !sp_on {
+                                        engine.stop().await;
+                                    }
+                                    shared.set_toast(format!("开启 TUN 失败: {e}"), true, false);
                                 }
                             }
                         } else {
-                            shared.set_toast(
-                                if enable { "TUN 开关已设为开启（选择节点后生效）" } else { "TUN 开关已关闭" },
-                                false,
-                                false,
-                            );
+                            shared.state.lock().unwrap().settings.tun_enabled = false;
+                            shared.set_toast("请先导入或创建一个节点再开启 TUN", true, false);
                         }
                         sync_all(&shared, &engine, &tray_tx, &store, true);
                     }
@@ -987,8 +1095,24 @@ async fn backend_loop(
                         }
                     }
                     BackendCmd::SaveState(new_state) => {
+                        let needs_reload = {
+                            let prev = shared.state.lock().unwrap();
+                            let active = prev.settings.system_proxy_enabled || prev.settings.tun_enabled;
+                            active
+                                && (prev.settings.mixed_port != new_state.settings.mixed_port
+                                    || prev.settings.allow_lan != new_state.settings.allow_lan
+                                    || prev.settings.tun_mtu != new_state.settings.tun_mtu
+                                    || prev.settings.tun_stack != new_state.settings.tun_stack
+                                    || prev.settings.dns_remote != new_state.settings.dns_remote
+                                    || prev.settings.dns_direct != new_state.settings.dns_direct
+                                    || prev.settings.ai_agent_optimize != new_state.settings.ai_agent_optimize
+                                    || prev.settings.rule_set_dir != new_state.settings.rule_set_dir)
+                        };
                         *shared.state.lock().unwrap() = new_state;
                         sync_all(&shared, &engine, &tray_tx, &store, true);
+                        if needs_reload {
+                            let _ = cmd_tx.send(BackendCmd::ReloadCore);
+                        }
                     }
                     BackendCmd::RebindHotkeys(bindings) => {
                         {
@@ -1050,6 +1174,22 @@ async fn backend_loop(
             }
         }
     }
+}
+
+fn resolve_or_pick_profile(state: &mut AppState) -> Option<Uuid> {
+    if let Some(pid) = state.selected_profile_id {
+        if state.get_profile(pid).is_some() {
+            return Some(pid);
+        }
+    }
+    let active_gid = state.active_group_id;
+    let fallback = active_gid
+        .and_then(|gid| state.profiles.iter().find(|p| p.group_id == gid).map(|p| p.id))
+        .or_else(|| state.profiles.first().map(|p| p.id));
+    if let Some(pid) = fallback {
+        state.selected_profile_id = Some(pid);
+    }
+    fallback
 }
 
 pub fn format_bytes(bytes: u64) -> String {

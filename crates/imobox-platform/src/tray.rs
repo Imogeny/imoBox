@@ -118,12 +118,11 @@ fn build_tooltip(state: &AppState, running_core: Option<CoreType>) -> String {
         .map(|p| p.name.as_str())
         .unwrap_or("未选择节点");
 
-    let mode = if state.settings.tun_enabled {
-        "TUN"
-    } else if state.settings.system_proxy_enabled {
-        "系统代理"
-    } else {
-        "仅本地端口"
+    let mode = match (state.settings.tun_enabled, state.settings.system_proxy_enabled) {
+        (true, true) => "TUN + 系统代理",
+        (true, false) => "TUN 模式",
+        (false, true) => "系统代理",
+        (false, false) => "待机",
     };
 
     match running_core {

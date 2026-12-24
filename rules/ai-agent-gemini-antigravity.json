@@ -1,0 +1,81 @@
+{
+  "name": "imoBox AI Agent Proxy Optimization (Gemini & Antigravity)",
+  "version": "1.0.0",
+  "description": "Optimized routing, DNS pinning, QUIC-to-TCP/H2 fallback, and TCP keep-alive rules for Google Gemini (Web/API/AI Studio/CLI) and Antigravity IDE / Google Code Assist.",
+  "optimizations": {
+    "pin_remote_dns": true,
+    "pin_proxy_before_cn_rules": true,
+    "reject_quic_udp_443_for_ai_domains": true,
+    "tcp_keep_alive_idle_sec": 30,
+    "tcp_keep_alive_interval_sec": 15
+  },
+  "groups": {
+    "gemini_web_and_api": {
+      "description": "Google Gemini web/mobile/live endpoints, AI Studio, DeepMind, NotebookLM, and Gemini API",
+      "domains": [
+        "gemini.google.com",
+        "bard.google.com",
+        "aistudio.google.com",
+        "makersuite.google.com",
+        "ai.google.dev",
+        "generativelanguage.googleapis.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "robinfrontend-pa.googleapis.com",
+        "geller-pa.googleapis.com",
+        "proactivebackend-pa.googleapis.com",
+        "waa-pa.googleapis.com",
+        "signaler-pa.googleapis.com",
+        "assistant-s3-pa.googleapis.com",
+        "ogads-pa.clients6.google.com",
+        "jules.google.com",
+        "labs.google",
+        "labs.google.com",
+        "notebooklm.google",
+        "notebooklm.google.com",
+        "deepmind.google",
+        "deepmind.com"
+      ],
+      "domain_suffixes": [
+        "gemini.google.com",
+        "aistudio.google.com",
+        "ai.google.dev",
+        "generativelanguage.googleapis.com",
+        "deepmind.google",
+        "notebooklm.google.com",
+        "labs.google"
+      ]
+    },
+    "antigravity_and_code_assist": {
+      "description": "Antigravity IDE, Gemini CLI, Google Cloud Code / Code Assist gRPC streaming, Vertex AI, and Google OAuth/Account endpoints",
+      "domains": [
+        "antigravity.google",
+        "antigravity-auto-updater-releases.storage.googleapis.com",
+        "aicode.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.sandbox.googleapis.com",
+        "autopush-cloudcode-pa.sandbox.googleapis.com",
+        "cloudaicompanion.googleapis.com",
+        "codeassist.google.com",
+        "aiplatform.googleapis.com",
+        "ml.googleapis.com",
+        "developerprofiles.googleapis.com",
+        "cloudresourcemanager.googleapis.com",
+        "serviceusage.googleapis.com",
+        "play.googleapis.com",
+        "firebaselogging-pa.googleapis.com",
+        "clientmetrics-pa.googleapis.com",
+        "oauth2.googleapis.com",
+        "accounts.google.com",
+        "apis.google.com"
+      ],
+      "domain_suffixes": [
+        "antigravity.google",
+        "cloudcode-pa.googleapis.com",
+        "cloudcode-pa.sandbox.googleapis.com",
+        "cloudaicompanion.googleapis.com",
+        "codeassist.google.com",
+        "aiplatform.googleapis.com"
+      ]
+    }
+  }
+}

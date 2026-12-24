@@ -114,17 +114,12 @@ fun ImoBoxApp(
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight(),
                         header = {
-                            val fishRes = when (vpnStatus.state) {
-                                VpnRunState.RUNNING -> R.drawable.ic_fish_tun
-                                VpnRunState.STARTING -> R.drawable.ic_fish_proxy
-                                else -> R.drawable.ic_fish_off
-                            }
                             Image(
-                                painter = painterResource(fishRes),
+                                painter = painterResource(R.drawable.ic_fish_off),
                                 contentDescription = "imoBox",
                                 modifier = Modifier
                                     .padding(top = 12.dp, bottom = 8.dp)
-                                    .size(40.dp),
+                                    .size(38.dp),
                             )
                         },
                     ) {
@@ -159,7 +154,13 @@ fun ImoBoxApp(
                         }
                     }
 
-                    VpnBannerBar(status = vpnStatus)
+                    val selectedProfileName = viewState.profiles
+                        .firstOrNull { it.id == viewState.selectedProfileId }
+                        ?.name
+                    VpnBannerBar(
+                        status = vpnStatus,
+                        selectedProfileName = selectedProfileName,
+                    )
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (selectedTab) {
@@ -190,69 +191,51 @@ fun ImoBoxApp(
 }
 
 @Composable
-private fun VpnBannerBar(status: VpnStatusSnapshot) {
-    val (fishRes, statusText, accentColor) = when (status.state) {
-        VpnRunState.RUNNING -> Triple(
-            R.drawable.ic_fish_tun,
-            "已连接 · ${status.profileName} [${status.primaryCore}]",
-            ImoColors.Green,
-        )
-        VpnRunState.STARTING -> Triple(
-            R.drawable.ic_fish_proxy,
-            "正在启动 ${status.profileName}...",
-            ImoColors.Amber,
-        )
-        VpnRunState.ERROR -> Triple(
-            R.drawable.ic_fish_off,
-            "错误: ${status.errorMessage ?: "启动失败"}",
-            ImoColors.Red,
-        )
-        VpnRunState.STOPPED -> Triple(
-            R.drawable.ic_fish_off,
-            "未连接 · 点击右下角按钮启动 VPN",
-            MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+private fun VpnBannerBar(
+    status: VpnStatusSnapshot,
+    selectedProfileName: String?,
+) {
+    // Neutral, steady top bar (no state-based color shifts; color transitions live on the centered Fish button)
+    val primaryText = when (status.state) {
+        VpnRunState.RUNNING -> "${status.profileName} · ${status.primaryCore}"
+        VpnRunState.STARTING -> "正在连接 · ${status.profileName}..."
+        VpnRunState.ERROR -> "连接失败: ${status.errorMessage ?: "请查看日志"}"
+        VpnRunState.STOPPED -> if (!selectedProfileName.isNullOrBlank()) {
+            "未连接 · $selectedProfileName"
+        } else {
+            "未连接 · 点击下方小鱼按钮启动"
+        }
     }
 
     Surface(
-        tonalElevation = 2.dp,
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f),
-            ) {
-                Image(
-                    painter = painterResource(fishRes),
-                    contentDescription = "状态图标",
-                    modifier = Modifier.size(30.dp),
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = primaryText,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                if (status.state == VpnRunState.RUNNING) {
+                    Spacer(Modifier.height(2.dp))
                     Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = accentColor,
+                        text = "↑ ${formatRate(status.txRateBps)}   ↓ ${formatRate(status.rxRateBps)}   ·   SOCKS5:${status.socksPort}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (status.state == VpnRunState.RUNNING) {
-                        Text(
-                            text = "↑ ${formatRate(status.txRateBps)}  ↓ ${formatRate(status.rxRateBps)}  |  SOCKS5:${status.socksPort}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
             }
         }
@@ -261,6 +244,6 @@ private fun VpnBannerBar(status: VpnStatusSnapshot) {
         modifier = Modifier
             .fillMaxWidth()
             .height(1.dp)
-            .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
     )
 }

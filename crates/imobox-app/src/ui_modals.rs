@@ -235,6 +235,7 @@ pub struct SettingsModal {
     pub tun_stack: String,
     pub dns_remote: String,
     pub dns_direct: String,
+    pub ai_agent_optimize: bool,
     pub hotkeys: HotkeyBindings,
 }
 
@@ -254,6 +255,7 @@ impl SettingsModal {
             tun_stack: s.tun_stack.clone(),
             dns_remote: s.dns_remote.clone(),
             dns_direct: s.dns_direct.clone(),
+            ai_agent_optimize: s.ai_agent_optimize,
             hotkeys: s.hotkeys.clone(),
         }
     }
@@ -491,6 +493,18 @@ pub fn show_settings_modal(
                     });
 
                 ui.separator();
+                ui.heading("AI Agent 代理优化");
+                ui.checkbox(
+                    &mut modal.ai_agent_optimize,
+                    "启用 Gemini & Antigravity（反重力）专项优化规则（推荐）",
+                );
+                ui.label(
+                    RichText::new("自动锁定 Gemini / AI Studio / Antigravity（含 Google Code Assist 后端）域名走代理与远程 DNS，拦截其 UDP/443 QUIC 强制走稳定 TCP/H2/gRPC 流，并自动保活长思考连接。可在规则集目录放置 ai-agent-gemini-antigravity.json 追加自定义规则。")
+                        .size(12.5)
+                        .color(Palette::TEXT_MUTED),
+                );
+
+                ui.separator();
                 ui.heading("DNS");
                 ui.label(
                     RichText::new("远程 DNS 优先推荐 IP 形式 DoH（免 bootstrap 域名解析依赖，稳定走代理隧道）")
@@ -588,6 +602,7 @@ pub fn show_settings_modal(
                     next.settings.tun_stack = modal.tun_stack.clone();
                     next.settings.dns_remote = modal.dns_remote.trim().to_string();
                     next.settings.dns_direct = modal.dns_direct.trim().to_string();
+                    next.settings.ai_agent_optimize = modal.ai_agent_optimize;
                     let hk = modal.hotkeys.clone();
                     next.settings.hotkeys = hk.clone();
                     backend.send(BackendCmd::SaveState(next));

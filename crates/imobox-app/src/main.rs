@@ -20,7 +20,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::backend::{spawn_backend, BackendCmd, BackendHandle, ToastMessage};
-use crate::theme::{apply_light_theme, Palette};
+use crate::theme::{apply_light_theme, pill_badge, Palette};
 use crate::ui_chain::{show_chain_editor, ChainEditorModal};
 use crate::ui_modals::{show_group_editor, show_settings_modal, GroupEditorModal, SettingsModal};
 use crate::ui_node::{show_node_editor, NodeEditorModal, NodeProtoTemplate};
@@ -266,445 +266,668 @@ impl eframe::App for ImoBoxApp {
             || state.settings.tun_enabled
             || matches!(engine_status, EngineStatus::Running(_));
 
-        // 1. Top Toolbar — uses egui::Sides so left actions and right filter/settings NEVER overlap
-        egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            egui::Sides::new().show(
-                ui,
-                |ui| {
-                    ui.label(
-                        RichText::new("imoBox")
-                            .strong()
-                            .size(20.0)
-                            .color(Palette::BLUE),
-                    );
-                    ui.separator();
+        // 1. Clean Top Toolbar (no top-left brand text; soft rounded pill controls)
+        let toolbar_frame = egui::Frame::NONE
+            .fill(Palette::SURFACE)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER));
+        egui::TopBottomPanel::top("top_toolbar")
+            .frame(toolbar_frame)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        // Group switcher
+                        let active_group = state.get_group(active_group_id);
+                        let active_group_label = active_group
+                            .map(|g| format!("{}  ({})", g.name, state.profiles_in_group(g.id).len()))
+                            .unwrap_or_else(|| "默认分组".to_string());
 
-                    // Group switcher
-                    let active_group = state.get_group(active_group_id);
-                    let active_group_label = active_group
-                        .map(|g| format!("{} [{}]", g.name, g.core.display_name()))
-                        .unwrap_or_else(|| "默认分组".to_string());
-
-                    egui::ComboBox::from_id_salt("active_group_combo")
-                        .selected_text(active_group_label)
-                        .width(185.0)
-                        .show_ui(ui, |ui| {
-                            for g in &state.groups {
-                                let cnt = state.profiles_in_group(g.id).len();
-                                let lbl =
-                                    format!("{} [{}] ({cnt})", g.name, g.core.display_name());
-                                if ui.selectable_label(g.id == active_group_id, lbl).clicked() {
-                                    let mut next = state.clone();
-                                    next.active_group_id = Some(g.id);
-                                    self.backend.send(BackendCmd::SaveState(next));
+                        egui::ComboBox::from_id_salt("active_group_combo")
+                            .selected_text(RichText::new(active_group_label).strong())
+                            .width(185.0)
+                            .show_ui(ui, |ui| {
+                                for g in &state.groups {
+                                    let cnt = state.profiles_in_group(g.id).len();
+                                    let lbl =
+                                        format!("{} [{}] ({cnt})", g.name, g.core.display_name());
+                                    if ui.selectable_label(g.id == active_group_id, lbl).clicked() {
+                                        let mut next = state.clone();
+                                        next.active_group_id = Some(g.id);
+                                        self.backend.send(BackendCmd::SaveState(next));
+                                    }
                                 }
-                            }
-                            ui.separator();
-                            if ui.button("➕ 新建分组").clicked() {
-                                self.group_modal = Some(GroupEditorModal::new_group());
-                                ui.close_menu();
-                            }
-                            if let Some(grp) = active_group {
-                                if ui.button("✎ 编辑当前分组").clicked() {
-                                    self.group_modal = Some(GroupEditorModal::from_group(grp));
+                                ui.separator();
+                                if ui.button("➕ 新建分组").clicked() {
+                                    self.group_modal = Some(GroupEditorModal::new_group());
                                     ui.close_menu();
                                 }
-                            }
-                        });
-
-                    // Per-group core quick toggle (locked while proxy / TUN / engine is active)
-                    if let Some(grp) = active_group {
-                        let next_core = match grp.core {
-                            CoreType::SingBox => CoreType::Xray,
-                            CoreType::Xray => CoreType::SingBox,
-                        };
-                        let core_color = if core_locked {
-                            Palette::TEXT_MUTED
-                        } else {
-                            match grp.core {
-                                CoreType::SingBox => Palette::GREEN,
-                                CoreType::Xray => Palette::PURPLE,
-                            }
-                        };
-                        let resp = ui
-                            .add_enabled(
-                                !core_locked,
-                                egui::Button::new(
-                                    RichText::new(format!("内核: {}", grp.core.display_name()))
-                                        .color(core_color)
-                                        .strong(),
-                                ),
-                            )
-                            .on_hover_text("点击切换当前分组默认内核")
-                            .on_disabled_hover_text("已开启代理或 TUN，请先关闭后再修改内核");
-                        if resp.clicked() {
-                            let mut next = state.clone();
-                            if let Some(g) = next.get_group_mut(grp.id) {
-                                g.core = next_core;
-                            }
-                            self.backend.send(BackendCmd::SaveState(next));
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Unified "节点配置" vertical dropdown menu (Clipboard, URL Sub, All Node Types, Chain Proxy)
-                    ui.menu_button(
-                        RichText::new("➕ 节点配置 ▼")
-                            .color(Palette::BLUE)
-                            .strong(),
-                        |ui| {
-                            ui.set_min_width(185.0);
-                            if ui.button("📋 从剪贴板导入").clicked() {
-                                self.backend.send(BackendCmd::ImportClipboard);
-                                ui.close_menu();
-                            }
-                            if ui.button("🌐 URL 订阅导入").clicked() {
-                                self.group_modal =
-                                    Some(GroupEditorModal::new_subscription_import());
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            for proto in NodeProtoTemplate::all() {
-                                if ui.button(format!("✚ 新建 {} 节点", proto.label())).clicked() {
-                                    self.node_modal =
-                                        Some(NodeEditorModal::new_template(active_group_id, proto));
-                                    ui.close_menu();
+                                if let Some(grp) = active_group {
+                                    if ui.button("✎ 编辑当前分组").clicked() {
+                                        self.group_modal = Some(GroupEditorModal::from_group(grp));
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
-                            ui.separator();
-                            if ui.button("🔗 新建链式代理").clicked() {
-                                self.chain_modal =
-                                    Some(ChainEditorModal::new_for_group(active_group_id));
-                                ui.close_menu();
-                            }
-                        },
-                    );
+                            });
 
-                    if ui.button("🔄 更新订阅").clicked() {
-                        self.backend.send(BackendCmd::UpdateSubscription {
-                            group_id: active_group_id,
-                            via_proxy: false,
-                        });
-                    }
-
-                    if ui.button("⚡ 测速").clicked() {
-                        self.backend
-                            .send(BackendCmd::TestGroupLatency(active_group_id));
-                    }
-                },
-                |ui| {
-                    if ui.button("⚙ 设置").clicked() {
-                        self.settings_modal = Some(SettingsModal::from_state(&state));
-                    }
-                    egui::Frame::NONE
-                        .fill(Color32::WHITE)
-                        .stroke(egui::Stroke::new(1.2_f32, Color32::BLACK))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.search_query)
-                                    .frame(false)
-                                    .hint_text("🔍 过滤节点...")
-                                    .desired_width(175.0),
-                            );
-                        });
-                },
-            );
-            ui.add_space(6.0);
-        });
-
-        // 2. Bottom Status Bar & Collapsible Log Drawer
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            if self.show_logs {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("实时日志").strong().size(16.0));
-                    if ui.button("📋 一键复制").clicked() {
-                        let all_text = self.backend.shared.logs.format_all_plain();
-                        if all_text.is_empty() {
-                            self.backend.shared.set_toast("当前暂无日志可复制", true, false);
-                        } else if let Ok(mut cb) = arboard::Clipboard::new() {
-                            if cb.set_text(all_text).is_ok() {
-                                self.backend
-                                    .shared
-                                    .set_toast("已复制全部日志到剪贴板", false, false);
-                            }
-                        }
-                    }
-                    if ui.button("🗑 清空").clicked() {
-                        self.backend.shared.logs.clear();
-                        self.cached_logs.clear();
-                    }
-                    ui.separator();
-                    ui.label("内核级别:");
-                    let mut lvl = state.settings.log_level.clone();
-                    egui::ComboBox::from_id_salt("log_level_quick")
-                        .selected_text(&lvl)
-                        .width(88.0)
-                        .show_ui(ui, |ui| {
-                            for opt in ["warning", "info", "debug", "error"] {
-                                if ui.selectable_value(&mut lvl, opt.to_string(), opt).clicked() {
-                                    self.backend.send(BackendCmd::SetLogLevel(opt.to_string()));
-                                }
-                            }
-                        });
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("log_drawer_scroll")
-                    .max_height(190.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for e in &self.cached_logs {
-                            let color = match e.level {
-                                LogLevel::Error => Palette::RED,
-                                LogLevel::Warn => Palette::AMBER,
-                                LogLevel::Info => Palette::BLUE,
-                                LogLevel::Core => Palette::LOG_CORE,
+                        // Per-group core quick toggle pill (locked while proxy / TUN / engine is active)
+                        if let Some(grp) = active_group {
+                            let next_core = match grp.core {
+                                CoreType::SingBox => CoreType::Xray,
+                                CoreType::Xray => CoreType::SingBox,
                             };
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] [{}] {}",
-                                    e.timestamp.format("%H:%M:%S"),
-                                    e.source,
-                                    e.message
-                                ))
-                                .monospace()
-                                .size(13.5)
-                                .color(color),
-                            );
+                            let (core_bg, core_fg) = if core_locked {
+                                (Palette::SLATE_SOFT, Palette::TEXT_MUTED)
+                            } else {
+                                match grp.core {
+                                    CoreType::SingBox => (Palette::GREEN_SOFT, Palette::GREEN),
+                                    CoreType::Xray => (Palette::PURPLE_SOFT, Palette::PURPLE),
+                                }
+                            };
+                            let resp = ui
+                                .add_enabled(
+                                    !core_locked,
+                                    egui::Button::new(
+                                        RichText::new(grp.core.display_name())
+                                            .color(core_fg)
+                                            .strong(),
+                                    )
+                                    .fill(core_bg)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(12)),
+                                )
+                                .on_hover_text("点击切换当前分组默认内核")
+                                .on_disabled_hover_text("代理或 TUN 运行中，关闭后可切换内核");
+                            if resp.clicked() {
+                                let mut next = state.clone();
+                                if let Some(g) = next.get_group_mut(grp.id) {
+                                    g.core = next_core;
+                                }
+                                self.backend.send(BackendCmd::SaveState(next));
+                            }
                         }
-                    });
-                ui.separator();
-            }
 
-            // Toast notification banner
-            let toast_active = if let Some(toast) = &self.cached_toast {
-                if toast.created_at.elapsed() < Duration::from_secs(7) {
-                    ui.horizontal(|ui| {
-                        let color = if toast.is_error {
-                            Palette::RED
+                        ui.add_space(2.0);
+
+                        // Primary "节点配置" dropdown pill
+                        let prev_fill = ui.visuals().widgets.inactive.weak_bg_fill;
+                        let prev_stroke = ui.visuals().widgets.inactive.bg_stroke;
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = Palette::BLUE_SOFT;
+                        ui.visuals_mut().widgets.inactive.bg_stroke =
+                            egui::Stroke::new(1.0_f32, Color32::from_rgb(191, 219, 254));
+                        ui.menu_button(
+                            RichText::new("＋ 节点配置")
+                                .color(Palette::BLUE)
+                                .strong(),
+                            |ui| {
+                                ui.set_min_width(190.0);
+                                if ui.button("📋 从剪贴板导入").clicked() {
+                                    self.backend.send(BackendCmd::ImportClipboard);
+                                    ui.close_menu();
+                                }
+                                if ui.button("🌐 URL 订阅导入").clicked() {
+                                    self.group_modal =
+                                        Some(GroupEditorModal::new_subscription_import());
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                for proto in NodeProtoTemplate::all() {
+                                    if ui
+                                        .button(format!("✚ 新建 {} 节点", proto.label()))
+                                        .clicked()
+                                    {
+                                        self.node_modal = Some(NodeEditorModal::new_template(
+                                            active_group_id,
+                                            proto,
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("🔗 新建链式代理").clicked() {
+                                    self.chain_modal =
+                                        Some(ChainEditorModal::new_for_group(active_group_id));
+                                    ui.close_menu();
+                                }
+                            },
+                        );
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = prev_fill;
+                        ui.visuals_mut().widgets.inactive.bg_stroke = prev_stroke;
+
+                        if ui
+                            .add(
+                                egui::Button::new("🔄 更新订阅")
+                                    .corner_radius(egui::CornerRadius::same(10)),
+                            )
+                            .clicked()
+                        {
+                            self.backend.send(BackendCmd::UpdateSubscription {
+                                group_id: active_group_id,
+                                via_proxy: false,
+                            });
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new("⚡ 测速")
+                                    .corner_radius(egui::CornerRadius::same(10)),
+                            )
+                            .clicked()
+                        {
+                            self.backend
+                                .send(BackendCmd::TestGroupLatency(active_group_id));
+                        }
+                    },
+                    |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("⚙ 设置")
+                                    .corner_radius(egui::CornerRadius::same(10)),
+                            )
+                            .clicked()
+                        {
+                            self.settings_modal = Some(SettingsModal::from_state(state));
+                        }
+                        // Compact pill search bar matching toolbar button height (30px)
+                        egui::Frame::NONE
+                            .fill(Palette::SURFACE_SUBTLE)
+                            .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER_STRONG))
+                            .corner_radius(egui::CornerRadius::same(15))
+                            .inner_margin(egui::Margin::symmetric(10, 0))
+                            .show(ui, |ui| {
+                                ui.set_height(28.0);
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.search_query)
+                                            .frame(false)
+                                            .hint_text("🔍")
+                                            .desired_width(126.0),
+                                    );
+                                    if !self.search_query.is_empty()
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("✕")
+                                                        .size(12.0)
+                                                        .color(Palette::TEXT_MUTED),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.search_query.clear();
+                                    }
+                                });
+                            });
+                    },
+                );
+            });
+
+        // 2. Bottom Control Dock (declared FIRST so log_drawer stacks cleanly directly above it)
+        let dock_frame = egui::Frame::NONE
+            .fill(Palette::SURFACE)
+            .inner_margin(egui::Margin::symmetric(14, 9))
+            .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER));
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(dock_frame)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                // Toast notification pill banner
+                if let Some(toast) = &self.cached_toast {
+                    if toast.created_at.elapsed() < Duration::from_secs(7) {
+                        let (bg, fg) = if toast.is_error {
+                            (Palette::RED_SOFT, Palette::RED)
                         } else {
-                            Palette::GREEN
+                            (Palette::GREEN_SOFT, Palette::GREEN)
                         };
-                        ui.label(RichText::new(&toast.text).color(color).strong());
-                        if toast.needs_admin_cta {
-                            if ui.button("🛡 以管理员重启").clicked() {
-                                self.backend.send(BackendCmd::RelaunchAsAdmin);
-                            }
-                        }
-                    });
-                    ui.separator();
-                    true
-                } else {
-                    false
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&toast.text).color(fg).strong());
+                                    if toast.needs_admin_cta {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("🛡 以管理员重启")
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(Palette::BLUE_BG)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(egui::CornerRadius::same(10)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.backend.send(BackendCmd::RelaunchAsAdmin);
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
                 }
-            } else {
-                false
-            };
-            let _ = toast_active;
 
-            ui.add_space(5.0);
-            egui::Sides::new().show(
-                ui,
-                |ui| {
-                    match &engine_status {
-                        EngineStatus::Running(snap) => {
-                            ui.label(
-                                RichText::new("● 运行中")
-                                    .strong()
-                                    .color(Palette::GREEN),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] {}  |  SOCKS:{}  HTTP:{}",
-                                    snap.primary_core.display_name(),
-                                    snap.profile_name,
-                                    snap.socks_port,
-                                    snap.http_port
-                                ))
-                                .color(Palette::TEXT_PRIMARY),
-                            );
-                            if snap.is_cross_core {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        match &engine_status {
+                            EngineStatus::Running(snap) => {
+                                pill_badge(ui, "● 运行中", Palette::GREEN_SOFT, Palette::GREEN);
                                 ui.label(
-                                    RichText::new(format!("跨核 {} 进程", snap.process_count))
-                                        .color(Palette::BLUE)
-                                        .strong(),
-                                );
-                            }
-                        }
-                        EngineStatus::Stopped => {
-                            ui.label(RichText::new("○ 已停止").color(Palette::TEXT_MUTED).strong());
-                            if let Some(sel) = state
-                                .selected_profile_id
-                                .and_then(|id| state.get_profile(id))
-                            {
-                                ui.label(
-                                    RichText::new(format!("已选: {}", sel.name))
+                                    RichText::new(&snap.profile_name)
+                                        .strong()
                                         .color(Palette::TEXT_PRIMARY),
                                 );
+                                pill_badge(
+                                    ui,
+                                    snap.primary_core.display_name(),
+                                    match snap.primary_core {
+                                        CoreType::SingBox => Palette::GREEN_SOFT,
+                                        CoreType::Xray => Palette::PURPLE_SOFT,
+                                    },
+                                    match snap.primary_core {
+                                        CoreType::SingBox => Palette::GREEN,
+                                        CoreType::Xray => Palette::PURPLE,
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "SOCKS:{} · HTTP:{}",
+                                        snap.socks_port, snap.http_port
+                                    ))
+                                    .size(12.5)
+                                    .color(Palette::TEXT_MUTED),
+                                );
+                                if snap.is_cross_core {
+                                    pill_badge(
+                                        ui,
+                                        &format!("跨核 {} 进程", snap.process_count),
+                                        Palette::BLUE_SOFT,
+                                        Palette::BLUE,
+                                    );
+                                }
+                            }
+                            EngineStatus::Stopped => {
+                                pill_badge(ui, "○ 待机", Palette::SLATE_SOFT, Palette::TEXT_MUTED);
+                                if let Some(sel) = state
+                                    .selected_profile_id
+                                    .and_then(|id| state.get_profile(id))
+                                {
+                                    ui.label(
+                                        RichText::new(format!("已选: {}", sel.name))
+                                            .color(Palette::TEXT_PRIMARY),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("开启系统代理或 TUN 即自动启动内核")
+                                            .size(13.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                }
                             }
                         }
-                    }
 
-                    if let Some(b) = &busy {
-                        ui.spinner();
-                        ui.label(RichText::new(b).color(Palette::AMBER).strong());
-                    }
-                },
-                |ui| {
-                    if ui
-                        .button(if self.show_logs { "日志 ▼" } else { "日志 ▲" })
-                        .clicked()
-                    {
-                        self.show_logs = !self.show_logs;
-                    }
-
-                    match &engine_status {
-                        EngineStatus::Running(_) => {
-                            if ui.button("⏹ 停止").clicked() {
-                                self.backend.send(BackendCmd::StopEngine);
-                            }
+                        if state.settings.ai_agent_optimize {
+                            pill_badge(ui, "AI 优化", Palette::BLUE_SOFT, Palette::BLUE);
                         }
-                        EngineStatus::Stopped => {
+
+                        if let Some(b) = &busy {
+                            ui.spinner();
+                            ui.label(RichText::new(b).color(Palette::AMBER).strong());
+                        }
+                    },
+                    |ui| {
+                        // Log drawer toggle pill
+                        let log_btn = egui::Button::new(
+                            RichText::new(if self.show_logs { "日志 ▼" } else { "日志 ▲" })
+                                .color(if self.show_logs {
+                                    Palette::BLUE
+                                } else {
+                                    Palette::TEXT_PRIMARY
+                                })
+                                .strong(),
+                        )
+                        .fill(if self.show_logs {
+                            Palette::BLUE_SOFT
+                        } else {
+                            Palette::SLATE_SOFT
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(14));
+                        if ui.add(log_btn).clicked() {
+                            self.show_logs = !self.show_logs;
+                        }
+
+                        // Routing mode selector
+                        let mut mode = state.settings.routing_mode;
+                        egui::ComboBox::from_id_salt("status_routing_mode")
+                            .selected_text(mode.label_zh())
+                            .width(98.0)
+                            .show_ui(ui, |ui| {
+                                for m in RoutingMode::all() {
+                                    if ui.selectable_value(&mut mode, m, m.label_zh()).clicked() {
+                                        self.backend.send(BackendCmd::SetRoutingMode(m));
+                                    }
+                                }
+                            });
+
+                        // TUN pill switch (auto-starts core on ON, auto-stops core when both switches OFF)
+                        let tun_on = state.settings.tun_enabled;
+                        let tun_btn = egui::Button::new(
+                            RichText::new(if tun_on { "TUN · 开" } else { "TUN · 关" })
+                                .color(if tun_on {
+                                    Color32::WHITE
+                                } else {
+                                    Palette::TEXT_PRIMARY
+                                })
+                                .strong(),
+                        )
+                        .fill(if tun_on {
+                            Palette::GREEN_BG
+                        } else {
+                            Palette::BTN_OFF_BG
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(16));
+                        let tun_tip = if state.settings.hotkeys.toggle_tun.trim().is_empty() {
+                            "开启自动启动内核，关闭系统代理与 TUN 后自动卸载内核".to_string()
+                        } else {
+                            format!(
+                                "热键: {} · 开启即启动内核，全部关闭即卸载",
+                                state.settings.hotkeys.toggle_tun
+                            )
+                        };
+                        if ui.add(tun_btn).on_hover_text(tun_tip).clicked() {
+                            self.backend.send(BackendCmd::ToggleTun);
+                        }
+
+                        // System Proxy pill switch (auto-starts core on ON, auto-stops core when both switches OFF)
+                        let sp_on = state.settings.system_proxy_enabled;
+                        let sp_btn = egui::Button::new(
+                            RichText::new(if sp_on {
+                                "系统代理 · 开"
+                            } else {
+                                "系统代理 · 关"
+                            })
+                            .color(if sp_on {
+                                Color32::WHITE
+                            } else {
+                                Palette::TEXT_PRIMARY
+                            })
+                            .strong(),
+                        )
+                        .fill(if sp_on {
+                            Palette::BLUE_BG
+                        } else {
+                            Palette::BTN_OFF_BG
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(16));
+                        let sp_tip = if state.settings.hotkeys.toggle_system_proxy.trim().is_empty()
+                        {
+                            "开启自动启动内核，关闭系统代理与 TUN 后自动卸载内核".to_string()
+                        } else {
+                            format!(
+                                "热键: {} · 开启即启动内核，全部关闭即卸载",
+                                state.settings.hotkeys.toggle_system_proxy
+                            )
+                        };
+                        if ui.add(sp_btn).on_hover_text(sp_tip).clicked() {
+                            self.backend.send(BackendCmd::ToggleSystemProxy);
+                        }
+                    },
+                );
+            });
+
+        // 2b. Resizable Log Drawer (docked directly above status_bar; drag top border to stretch)
+        if self.show_logs {
+            let max_log_h = (ctx.screen_rect().height() * 0.65).max(200.0);
+            let log_frame = egui::Frame::NONE
+                .fill(Palette::SURFACE)
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER));
+            egui::TopBottomPanel::bottom("log_drawer")
+                .resizable(true)
+                .default_height(220.0)
+                .min_height(110.0)
+                .max_height(max_log_h)
+                .frame(log_frame)
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    // Subtle centered visual drag indicator pill
+                    ui.vertical_centered(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(40.0, 4.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(2),
+                            Palette::BORDER_STRONG,
+                        );
+                    });
+                    ui.add_space(4.0);
+
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new("实时日志").strong().size(15.0));
+                            pill_badge(
+                                ui,
+                                &format!("{} 条", self.cached_logs.len()),
+                                Palette::SLATE_SOFT,
+                                Palette::TEXT_MUTED,
+                            );
                             if ui
-                                .add_enabled(
-                                    state.selected_profile_id.is_some(),
-                                    egui::Button::new("▶ 启动"),
+                                .add(
+                                    egui::Button::new("📋 复制")
+                                        .corner_radius(egui::CornerRadius::same(10)),
                                 )
                                 .clicked()
                             {
-                                if let Some(pid) = state.selected_profile_id {
-                                    self.backend.send(BackendCmd::StartProfile(pid));
+                                let all_text = self.backend.shared.logs.format_all_plain();
+                                if all_text.is_empty() {
+                                    self.backend.shared.set_toast(
+                                        "当前暂无日志可复制",
+                                        true,
+                                        false,
+                                    );
+                                } else if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    if cb.set_text(all_text).is_ok() {
+                                        self.backend.shared.set_toast(
+                                            "已复制全部日志到剪贴板",
+                                            false,
+                                            false,
+                                        );
+                                    }
                                 }
                             }
-                        }
-                    }
+                            if ui
+                                .add(
+                                    egui::Button::new("🗑 清空")
+                                        .corner_radius(egui::CornerRadius::same(10)),
+                                )
+                                .clicked()
+                            {
+                                self.backend.shared.logs.clear();
+                                self.cached_logs.clear();
+                            }
+                            ui.label(
+                                RichText::new("级别:")
+                                    .size(13.0)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut lvl = state.settings.log_level.clone();
+                            egui::ComboBox::from_id_salt("log_level_quick")
+                                .selected_text(&lvl)
+                                .width(86.0)
+                                .show_ui(ui, |ui| {
+                                    for opt in ["warning", "info", "debug", "error"] {
+                                        if ui
+                                            .selectable_value(&mut lvl, opt.to_string(), opt)
+                                            .clicked()
+                                        {
+                                            self.backend
+                                                .send(BackendCmd::SetLogLevel(opt.to_string()));
+                                        }
+                                    }
+                                });
+                        },
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("✕").color(Palette::TEXT_MUTED).strong(),
+                                    )
+                                    .fill(Palette::SLATE_SOFT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(10)),
+                                )
+                                .on_hover_text("收起日志面板")
+                                .clicked()
+                            {
+                                self.show_logs = false;
+                            }
+                        },
+                    );
+                    ui.add_space(6.0);
 
-                    // Routing mode selector
-                    let mut mode = state.settings.routing_mode;
-                    egui::ComboBox::from_id_salt("status_routing_mode")
-                        .selected_text(mode.label_zh())
-                        .width(96.0)
-                        .show_ui(ui, |ui| {
-                            for m in RoutingMode::all() {
-                                if ui.selectable_value(&mut mode, m, m.label_zh()).clicked() {
-                                    self.backend.send(BackendCmd::SetRoutingMode(m));
-                                }
-                            }
+                    egui::Frame::NONE
+                        .fill(Palette::SURFACE_SUBTLE)
+                        .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("log_drawer_scroll")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for e in &self.cached_logs {
+                                        let color = match e.level {
+                                            LogLevel::Error => Palette::RED,
+                                            LogLevel::Warn => Palette::AMBER,
+                                            LogLevel::Info => Palette::BLUE,
+                                            LogLevel::Core => Palette::LOG_CORE,
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "[{}] [{}] {}",
+                                                e.timestamp.format("%H:%M:%S"),
+                                                e.source,
+                                                e.message
+                                            ))
+                                            .monospace()
+                                            .size(13.0)
+                                            .color(color),
+                                        );
+                                    }
+                                });
                         });
-
-                    // TUN quick toggle
-                    let tun_on = state.settings.tun_enabled;
-                    let tun_btn = egui::Button::new(
-                        RichText::new(if tun_on { "TUN: 开" } else { "TUN: 关" })
-                            .color(if tun_on { Color32::WHITE } else { Palette::TEXT_PRIMARY })
-                            .strong(),
-                    )
-                    .fill(if tun_on {
-                        Palette::GREEN_BG
-                    } else {
-                        Palette::BTN_OFF_BG
-                    });
-                    let tun_tip = if state.settings.hotkeys.toggle_tun.trim().is_empty() {
-                        "热键: 未设置".to_string()
-                    } else {
-                        format!("热键: {}", state.settings.hotkeys.toggle_tun)
-                    };
-                    if ui.add(tun_btn).on_hover_text(tun_tip).clicked() {
-                        self.backend.send(BackendCmd::ToggleTun);
-                    }
-
-                    // System Proxy quick toggle
-                    let sp_on = state.settings.system_proxy_enabled;
-                    let sp_btn = egui::Button::new(
-                        RichText::new(if sp_on {
-                            "系统代理: 开"
-                        } else {
-                            "系统代理: 关"
-                        })
-                        .color(if sp_on { Color32::WHITE } else { Palette::TEXT_PRIMARY })
-                        .strong(),
-                    )
-                    .fill(if sp_on {
-                        Palette::BLUE_BG
-                    } else {
-                        Palette::BTN_OFF_BG
-                    });
-                    let sp_tip = if state.settings.hotkeys.toggle_system_proxy.trim().is_empty() {
-                        "热键: 未设置".to_string()
-                    } else {
-                        format!("热键: {}", state.settings.hotkeys.toggle_system_proxy)
-                    };
-                    if ui.add(sp_btn).on_hover_text(sp_tip).clicked() {
-                        self.backend.send(BackendCmd::ToggleSystemProxy);
-                    }
-                },
-            );
-            ui.add_space(5.0);
-        });
-
-        // 3. Central Node Table (uses cached filtered indices -> zero allocations per resize frame)
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.cached_filtered_indices.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(110.0);
-                    ui.label(
-                        RichText::new("当前分组暂无节点")
-                            .size(18.0)
-                            .color(Palette::TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("点击上方「节点配置」导入剪贴板、URL 订阅，或手动新建节点与链式代理")
-                            .color(Palette::TEXT_MUTED),
-                    );
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 320.0).max(0.0) / 2.0);
-                        if ui.button("📋 从剪贴板导入").clicked() {
-                            self.backend.send(BackendCmd::ImportClipboard);
-                        }
-                        if ui.button("🌐 URL 订阅导入").clicked() {
-                            self.group_modal =
-                                Some(GroupEditorModal::new_subscription_import());
-                        }
-                        if ui.button("🔗 新建链式代理").clicked() {
-                            self.chain_modal =
-                                Some(ChainEditorModal::new_for_group(active_group_id));
-                        }
-                    });
                 });
-            } else {
-                let mut next_chain_modal = None;
-                let mut next_node_modal = None;
-                let mut next_preview_modal = None;
-                render_profile_table(
-                    ui,
-                    &self.cached_state,
-                    &self.cached_status,
-                    &self.cached_filtered_indices,
-                    &self.backend,
-                    core_locked,
-                    &mut next_chain_modal,
-                    &mut next_node_modal,
-                    &mut next_preview_modal,
-                );
-                if next_chain_modal.is_some() {
-                    self.chain_modal = next_chain_modal;
-                }
-                if next_node_modal.is_some() {
-                    self.node_modal = next_node_modal;
-                }
-                if next_preview_modal.is_some() {
-                    self.config_preview_modal = next_preview_modal;
-                }
-            }
-        });
+        }
+
+        // 3. Central Elevated Node Card (zero allocations per resize frame)
+        let central_frame = egui::Frame::NONE
+            .fill(Palette::CANVAS_BG)
+            .inner_margin(egui::Margin::same(12));
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Palette::SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        if self.cached_filtered_indices.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(96.0);
+                                ui.label(
+                                    RichText::new("当前分组暂无节点")
+                                        .size(18.0)
+                                        .color(Palette::TEXT_PRIMARY)
+                                        .strong(),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(
+                                        "点击上方「＋ 节点配置」导入剪贴板、URL 订阅，或手动新建节点与链式代理",
+                                    )
+                                    .color(Palette::TEXT_MUTED),
+                                );
+                                ui.add_space(18.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space((ui.available_width() - 360.0).max(0.0) / 2.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("📋 从剪贴板导入")
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(Palette::BLUE_BG)
+                                            .stroke(egui::Stroke::NONE)
+                                            .corner_radius(egui::CornerRadius::same(12)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.backend.send(BackendCmd::ImportClipboard);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("🌐 URL 订阅导入")
+                                                .corner_radius(egui::CornerRadius::same(12)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.group_modal =
+                                            Some(GroupEditorModal::new_subscription_import());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("🔗 新建链式代理")
+                                                .corner_radius(egui::CornerRadius::same(12)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.chain_modal = Some(ChainEditorModal::new_for_group(
+                                            active_group_id,
+                                        ));
+                                    }
+                                });
+                            });
+                        } else {
+                            let mut next_chain_modal = None;
+                            let mut next_node_modal = None;
+                            let mut next_preview_modal = None;
+                            render_profile_table(
+                                ui,
+                                &self.cached_state,
+                                &self.cached_status,
+                                &self.cached_filtered_indices,
+                                &self.backend,
+                                core_locked,
+                                &mut next_chain_modal,
+                                &mut next_node_modal,
+                                &mut next_preview_modal,
+                            );
+                            if next_chain_modal.is_some() {
+                                self.chain_modal = next_chain_modal;
+                            }
+                            if next_node_modal.is_some() {
+                                self.node_modal = next_node_modal;
+                            }
+                            if next_preview_modal.is_some() {
+                                self.config_preview_modal = next_preview_modal;
+                            }
+                        }
+                    });
+            });
 
         // 4. Modals
         if let Some(mut modal) = self.chain_modal.take() {
@@ -798,29 +1021,34 @@ fn render_profile_table(
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(44.0)) // Status
             .column(Column::remainder().at_least(200.0)) // Name
-            .column(Column::initial(110.0).at_least(85.0)) // Protocol
+            .column(Column::initial(114.0).at_least(88.0)) // Protocol
             .column(Column::remainder().at_least(200.0)) // Address / Chain path
-            .column(Column::initial(96.0).at_least(80.0)) // Core
-            .column(Column::initial(84.0).at_least(68.0)) // Latency
+            .column(Column::initial(104.0).at_least(84.0)) // Core
+            .column(Column::initial(90.0).at_least(72.0)) // Latency
             .sense(egui::Sense::click())
-            .header(30.0, |mut header| {
+            .header(34.0, |mut header| {
                 header.col(|ui| {
-                    ui.strong("状态");
+                    ui.label(RichText::new("状态").size(13.0).color(Palette::TEXT_MUTED).strong());
                 });
                 header.col(|ui| {
-                    ui.strong("名称");
+                    ui.label(RichText::new("名称").size(13.0).color(Palette::TEXT_MUTED).strong());
                 });
                 header.col(|ui| {
-                    ui.strong("类型");
+                    ui.label(RichText::new("协议").size(13.0).color(Palette::TEXT_MUTED).strong());
                 });
                 header.col(|ui| {
-                    ui.strong("地址 / 链式路径");
+                    ui.label(
+                        RichText::new("地址 / 链式路径")
+                            .size(13.0)
+                            .color(Palette::TEXT_MUTED)
+                            .strong(),
+                    );
                 });
                 header.col(|ui| {
-                    ui.strong("内核");
+                    ui.label(RichText::new("内核").size(13.0).color(Palette::TEXT_MUTED).strong());
                 });
                 header.col(|ui| {
-                    ui.strong("延迟");
+                    ui.label(RichText::new("延迟").size(13.0).color(Palette::TEXT_MUTED).strong());
                 });
             })
             .body(|mut body| {
@@ -829,7 +1057,7 @@ fn render_profile_table(
                     let is_selected = state.selected_profile_id == Some(p.id);
                     let is_running = running_id == Some(p.id);
 
-                    body.row(32.0, |mut row| {
+                    body.row(36.0, |mut row| {
                         row.set_selected(is_selected);
 
                         // Col 0: Status
@@ -837,14 +1065,14 @@ fn render_profile_table(
                             if is_running {
                                 ui.label(
                                     RichText::new("●")
-                                        .size(17.0)
+                                        .size(16.0)
                                         .color(Palette::GREEN)
                                         .strong(),
                                 );
                             } else if is_selected {
                                 ui.label(
-                                    RichText::new("▶")
-                                        .size(15.0)
+                                    RichText::new("●")
+                                        .size(12.0)
                                         .color(Palette::BLUE)
                                         .strong(),
                                 );
@@ -856,6 +1084,10 @@ fn render_profile_table(
                             let text = if is_running {
                                 RichText::new(&p.name)
                                     .strong()
+                                    .color(Palette::GREEN)
+                            } else if is_selected {
+                                RichText::new(&p.name)
+                                    .strong()
                                     .color(Palette::TEXT_PRIMARY)
                             } else {
                                 RichText::new(&p.name).color(Palette::TEXT_PRIMARY)
@@ -863,14 +1095,14 @@ fn render_profile_table(
                             ui.label(text);
                         });
 
-                        // Col 2: Protocol / Chain badge
+                        // Col 2: Protocol / Chain pill badge
                         row.col(|ui| {
-                            let color = if p.is_chain() {
-                                Palette::BLUE
+                            let (bg, fg) = if p.is_chain() {
+                                (Palette::BLUE_SOFT, Palette::BLUE)
                             } else {
-                                Palette::PURPLE
+                                (Palette::PURPLE_SOFT, Palette::PURPLE)
                             };
-                            ui.label(RichText::new(p.type_label()).color(color).strong());
+                            pill_badge(ui, &p.type_label(), bg, fg);
                         });
 
                         // Col 3: Endpoint or chain summary
@@ -894,22 +1126,26 @@ fn render_profile_table(
                             ui.label(RichText::new(desc).color(Palette::TEXT_MUTED));
                         });
 
-                        // Col 4: Effective core
+                        // Col 4: Effective core pill badge
                         row.col(|ui| {
-                            let (label, color) = match &p.kind {
+                            let (label, bg, fg) = match &p.kind {
                                 ProfileKind::Node(_) => {
                                     let c = state.effective_core(p);
-                                    let col = match c {
-                                        CoreType::SingBox => Palette::GREEN,
-                                        CoreType::Xray => Palette::PURPLE,
+                                    let (b, f) = match c {
+                                        CoreType::SingBox => (Palette::GREEN_SOFT, Palette::GREEN),
+                                        CoreType::Xray => (Palette::PURPLE_SOFT, Palette::PURPLE),
                                     };
-                                    (c.display_name().to_string(), col)
+                                    (c.display_name().to_string(), b, f)
                                 }
                                 ProfileKind::Chain(c) => {
                                     let (_, is_cross) =
                                         crate::backend::build_chain_topology_hint(state, &c.hops);
                                     if is_cross {
-                                        ("双核桥接".to_string(), Palette::BLUE)
+                                        (
+                                            "双核桥接".to_string(),
+                                            Palette::BLUE_SOFT,
+                                            Palette::BLUE,
+                                        )
                                     } else {
                                         let first_core = c
                                             .hops
@@ -917,34 +1153,38 @@ fn render_profile_table(
                                             .and_then(|id| state.get_profile(*id))
                                             .map(|h| state.effective_core(h))
                                             .unwrap_or(CoreType::SingBox);
-                                        let col = match first_core {
-                                            CoreType::SingBox => Palette::GREEN,
-                                            CoreType::Xray => Palette::PURPLE,
+                                        let (b, f) = match first_core {
+                                            CoreType::SingBox => {
+                                                (Palette::GREEN_SOFT, Palette::GREEN)
+                                            }
+                                            CoreType::Xray => {
+                                                (Palette::PURPLE_SOFT, Palette::PURPLE)
+                                            }
                                         };
-                                        (first_core.display_name().to_string(), col)
+                                        (first_core.display_name().to_string(), b, f)
                                     }
                                 }
                             };
-                            ui.label(RichText::new(label).color(color).strong());
+                            pill_badge(ui, &label, bg, fg);
                         });
 
-                        // Col 5: Latency
+                        // Col 5: Latency pill badge
                         row.col(|ui| match p.latency_ms {
                             Some(ms) if ms > 0 => {
-                                let col = if ms < 150 {
-                                    Palette::GREEN
+                                let (bg, fg) = if ms < 150 {
+                                    (Palette::GREEN_SOFT, Palette::GREEN)
                                 } else if ms < 400 {
-                                    Palette::AMBER
+                                    (Palette::AMBER_SOFT, Palette::AMBER)
                                 } else {
-                                    Palette::RED
+                                    (Palette::RED_SOFT, Palette::RED)
                                 };
-                                ui.label(RichText::new(format!("{ms} ms")).color(col).strong());
+                                pill_badge(ui, &format!("{ms} ms"), bg, fg);
                             }
                             Some(-1) => {
-                                ui.label(RichText::new("超时").color(Palette::RED).strong());
+                                pill_badge(ui, "超时", Palette::RED_SOFT, Palette::RED);
                             }
                             _ => {
-                                ui.label(RichText::new("-").color(Palette::TEXT_MUTED));
+                                ui.label(RichText::new("—").color(Palette::TEXT_MUTED));
                             }
                         });
 
@@ -958,7 +1198,7 @@ fn render_profile_table(
                         }
 
                         resp.context_menu(|ui| {
-                            if ui.button("▶ 启用并连接").clicked() {
+                            if ui.button("▶ 连接此节点").clicked() {
                                 backend.send(BackendCmd::StartProfile(p.id));
                                 ui.close_menu();
                             }

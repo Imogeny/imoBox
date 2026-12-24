@@ -487,6 +487,8 @@ pub struct AppSettings {
     pub dns_direct: String,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    #[serde(default = "default_true")]
+    pub ai_agent_optimize: bool,
     #[serde(default)]
     pub dirty_system_proxy: bool,
 }
@@ -563,6 +565,7 @@ impl Default for AppSettings {
             dns_remote: default_dns_remote(),
             dns_direct: default_dns_direct(),
             log_level: default_log_level(),
+            ai_agent_optimize: true,
             dirty_system_proxy: false,
         }
     }

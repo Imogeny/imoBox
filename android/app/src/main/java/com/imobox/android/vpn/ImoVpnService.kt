@@ -87,6 +87,7 @@ class ImoVpnService : VpnService() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val underlyingNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+    private var protectServer: ProtectSocketServer? = null
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -246,15 +247,27 @@ class ImoVpnService : VpnService() {
                 )
 
                 val rulesDir = coreManager.ensureRulesExtracted()
+                val protectSockFile = File(cacheDir, "imobox_runtime/protect.sock")
                 val planStr = NativeBridge.compileAndroidPlanJson(
                     rawState,
                     targetProfile.id,
                     20900,
                     rulesDir.absolutePath,
+                    protectSockFile.absolutePath,
                 )
                 val plan = NativeBridge.json.decodeFromString<AndroidPlanResponse>(planStr)
                 if (!plan.ok) {
                     throw IllegalStateException(plan.error ?: "配置编译失败")
+                }
+
+                if (plan.processes.any { it.core == "sing-box" }) {
+                    val pServer = ProtectSocketServer(
+                        socketFile = protectSockFile,
+                        protectFd = { fd -> protect(fd) },
+                        onLog = { msg -> coreManager.logSystem("vpn", msg) },
+                    )
+                    pServer.start()
+                    protectServer = pServer
                 }
 
                 val hopsSummary = plan.hops.joinToString(" → ") { "${it.name}[${it.core}]" }
@@ -540,6 +553,14 @@ class ImoVpnService : VpnService() {
 
         // 1. Kill Go cores first so all loopback SOCKS5 sockets get instant RST/EOF
         coreManager.stopAll()
+
+        // 1b. Stop protect_path Unix socket server
+        val ps = protectServer
+        protectServer = null
+        try {
+            ps?.stop()
+        } catch (_: Exception) {
+        }
 
         // 2. Close TUN fd immediately so any blocked tun read wakes up immediately
         val pfd = vpnInterface

@@ -10,9 +10,11 @@
 - **NekoBox 风格链式代理（同核原生 + 跨核自动搭桥）**
   - 链式代理作为独立条目，按顺序配置 `[前置节点 -> ... -> 落地节点]`。
   - 同核链直接编译为 `detour`（sing-box）或 `sockopt.dialerProxy`（Xray）单进程串联；跨核链自动分配本地回环桥接端口无感串联。
+- **AI Agent 代理优化（Gemini & Antigravity）**
+  - 内置并支持自定义规则 [rules/ai-agent-gemini-antigravity.json](rules/ai-agent-gemini-antigravity.json)，自动锁定 Gemini / AI Studio / Antigravity（含 Google Code Assist 后端）走代理与远程 DNS，拦截其 QUIC（UDP/443）稳定 TCP/H2/gRPC 长连接并启用 TCP Keep-Alive。
 - **双核统一 TUN / Android VPN 体验**
-  - **Windows**：`sing-box` 单进程原生 TUN；`Xray` 开启 TUN 时自动由轻量 `sing-box` 接管 TUN 网卡并放行 `xray.exe` 避免路由回环。
-  - **Android 15–17（arm64-v8a）**：独立 `:vpn` 后台进程（`foregroundServiceType="specialUse"`，规避 Android 15 `dataSync` 6 小时强杀限制）+ 全量 **16 KB 内存页对齐** + 纯 C `hev-socks5-tunnel` 接管 `VpnService` TUN FD，单核模式下仅拉起 1 个原版 Go 内核进程，省内存零回环；支持分应用代理、下拉快捷磁贴（`TileService`）与平板/折叠屏自适应布局。
+  - **Windows**：`sing-box` 单进程原生 TUN；`Xray` 开启 TUN 时自动由轻量 `sing-box` 接管 TUN 网卡并放行 `xray.exe` 避免路由回环；系统代理 / TUN 开关与内核启停自动联动（任一开启即启动内核，全部关闭自动卸载），支持可拉伸实时日志面板。
+  - **Android 15–17（arm64-v8a）**：独立 `:vpn` 后台进程（`foregroundServiceType="specialUse"`，规避 Android 15 `dataSync` 6 小时强杀限制）+ 全量 **16 KB 内存页对齐** + 纯 C `hev-socks5-tunnel` 接管 `VpnService` TUN FD + 原生 `protect_path` Socket 保护通道，单核模式下仅拉起 1 个原版 Go 内核进程，省内存零回环；配备 NekoBox 风格居中圆形小鱼渐变启停按钮、分应用代理、下拉快捷磁贴（`TileService`）与平板/折叠屏自适应布局。
   - 针对 XTLS Vision 节点自动在本地 0ms 拦截 QUIC（UDP/443），避免无效上游握手与日志刷屏。
 - **DNS 首选 IP DoH 预设**
   - 内置免 bootstrap 域名依赖的远程 DoH 预设（Cloudflare `1.1.1.1`/`1.0.0.1`、Google `8.8.8.8`/`8.8.4.4`、Quad9 `9.9.9.9`）与直连 DNS 预设（阿里/腾讯），同时支持自由定制。
@@ -26,14 +28,14 @@
 ## 快速开始
 
 ### Windows x64
-1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.2-win64.zip` 并解压到任意英文路径。
+1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.3-win64.zip` 并解压到任意英文路径。
 2. 压缩包内已附带从官方源码编译的 `bin/sing-box.exe`（v1.14.5）与 `bin/xray.exe`（v26.11.9），双击 `imobox.exe` 即可直接运行（便携模式，配置保存在同目录 `data/state.json`）。
 3. 如需开启 **TUN 模式**，可在「设置 → TUN 模式」点击「以管理员身份重启」，即可通过热键或托盘无弹窗秒切 TUN。
 
 ### macOS（Apple Silicon M1–M4+ & Intel 白苹果，macOS 13+）
 1. 前往 [Releases](../../releases) 下载对应架构的 `.dmg`：
-   - Apple Silicon（M1/M2/M3/M4）：`imoBox-v0.2.2-macos-arm64.dmg`
-   - Intel Mac：`imoBox-v0.2.2-macos-x64.dmg`
+   - Apple Silicon（M1/M2/M3/M4）：`imoBox-v0.2.3-macos-arm64.dmg`
+   - Intel Mac：`imoBox-v0.2.3-macos-x64.dmg`
 2. 打开 `.dmg` 将 `imoBox.app` 拖入 `Applications` 文件夹（已内置官方原版 `sing-box` 与 `Xray` 并完成 Ad-Hoc 签名，**无需关闭 SIP**，数据保存在 `~/Library/Application Support/imoBox/`）。
 3. 开源免费版未购买 Apple 公证证书，macOS 15 Sequoia+ 白苹果首次运行如遇 Gatekeeper 提示，任选以下一种方式放行即可：
    - **终端一键放行（推荐）**：`xattr -cr /Applications/imoBox.app`
@@ -41,7 +43,7 @@
 4. 系统代理免密码开箱即用；如需开启 **TUN (`utun`) 模式**，在「设置 → TUN 模式」点击「以管理员身份重启」并通过 Touch ID / 密码授权即可。
 
 ### Android 15–17（arm64-v8a，兼容 Android 10+）
-1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.2-android-arm64.apk` 并直接安装。
+1. 前往 [Releases](../../releases) 下载最新的 `imoBox-v0.2.3-android-arm64.apk` 并直接安装。
 2. APK 内已封装 16 KB 内存页对齐的官方 `sing-box`（v1.14.5）、`Xray-core`（v26.11.9）、`hev-socks5-tunnel`、Rust 共享引擎 `libimobox_ffi.so` 及内置精简大陆分流规则（`geoip`/`geosite`）。
 3. 首次点击连接时授权系统 VPN 权限，即可在通知栏或下拉快捷开关（Tile）一键启停。
 

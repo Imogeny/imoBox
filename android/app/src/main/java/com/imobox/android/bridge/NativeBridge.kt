@@ -32,7 +32,13 @@ object NativeBridge {
     external fun deleteProfileJson(stateJson: String, profileId: String): String
     external fun updateSettingsJson(stateJson: String, patchJson: String): String
     external fun updateLatenciesJson(stateJson: String, mapJson: String): String
-    external fun compileAndroidPlanJson(stateJson: String, profileId: String, basePort: Int, assetDir: String): String
+    external fun compileAndroidPlanJson(
+        stateJson: String,
+        profileId: String,
+        basePort: Int,
+        assetDir: String,
+        protectPath: String,
+    ): String
     external fun stripAnsi(raw: String): String
 }
 
@@ -112,6 +118,7 @@ data class SettingsDto(
     @SerialName("dns_remote") val dnsRemote: String = "https://1.1.1.1/dns-query",
     @SerialName("dns_direct") val dnsDirect: String = "223.5.5.5",
     @SerialName("log_level") val logLevel: String = "warning",
+    @SerialName("ai_agent_optimize") val aiAgentOptimize: Boolean = true,
 )
 
 @Serializable
@@ -163,6 +170,7 @@ data class SettingsPatchDto(
     @SerialName("dns_remote") val dnsRemote: String? = null,
     @SerialName("dns_direct") val dnsDirect: String? = null,
     @SerialName("log_level") val logLevel: String? = null,
+    @SerialName("ai_agent_optimize") val aiAgentOptimize: Boolean? = null,
     @SerialName("active_group_id") val activeGroupId: String? = null,
     @SerialName("selected_profile_id") val selectedProfileId: String? = null,
 )
